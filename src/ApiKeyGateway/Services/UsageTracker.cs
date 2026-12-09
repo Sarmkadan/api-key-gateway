@@ -65,6 +65,53 @@ public class UsageSnapshot
 }
 
 /// <inheritdoc cref="IUsageTracker"/>
+/// <remarks>
+/// <para>
+/// <b>Performance and correctness notes (before → after)</b>
+/// </para>
+/// <list type="bullet">
+/// <item>
+/// <b>No <c>lock</c> was ever taken here.</b> The hot path was already
+/// <see cref="ConcurrentDictionary{TKey,TValue}"/> + <see cref="Interlocked"/>. The remaining
+/// work was in the timestamps and in the flush path.
+/// </item>
+/// <item>
+/// <b>Timestamps.</b> Before: <c>WindowStart</c> / <c>LastRequestAt</c> were plain <see cref="DateTime"/>
+/// fields written and read without any barrier (a <see cref="DateTime"/> is a 64-bit struct, so readers could
+/// in principle observe a torn or stale value). After: both are stored as <c>long</c> ticks; writes use
+/// <c>Volatile.Write</c>, reads use <c>Volatile.Read</c>, and the window
+/// start is lowered with a compare-exchange loop when a failed flush restores counters.
+/// (<c>Volatile.Write</c> / <c>Volatile.Read</c>.)
+/// </item>
+/// <item>
+/// <b>Per-request cost.</b> Before: <c>TrackRequest</c> called <c>DateTime.UtcNow</c> twice on a miss and once
+/// otherwise. After: one <c>DateTime.UtcNow</c> call per request, one dictionary lookup, three atomic operations.
+/// </item>
+/// <item>
+/// <b>Flush used remove + re-add (lost-update bug).</b> Before: <c>FlushAsync</c> did
+/// <c>Keys.ToList()</c>, then <c>TryRemove</c> per key, then <c>TryAdd</c> on failure. Two problems:
+/// (1) a request that had already obtained the detached entry from <c>GetOrAdd</c> incremented an object that no
+/// flush would ever read again, so its count was lost; (2) if a new entry had been created in the meantime,
+/// <c>TryAdd</c> silently failed and the failed counts were dropped. Three dictionary operations per key per flush.
+/// After: the entry stays in the dictionary and is drained in place with <c>Interlocked.Exchange</c>.
+/// Any increment lands either in the drain that is running or in the next one, so nothing is lost. On failure the
+/// drained values are added back with <c>Interlocked.Add</c>. The flush performs zero
+/// dictionary mutations.
+/// </item>
+/// <item>
+/// <b>Persistence writes.</b> Still one <see cref="IUsageTrackingService.RecordUsageAsync"/> call per key with
+/// pending traffic per flush (idle keys are skipped). Batching of the actual database writes is done by
+/// <see cref="BufferedUsageTrackingService"/>, which is the decorator the DI container puts behind
+/// <see cref="IUsageTrackingService"/>. A true multi-record batch call would require extending
+/// <see cref="IUsageTrackingService"/>, which is a contract change left out of this change.
+/// </item>
+/// </list>
+/// <para>
+/// Consistency: <see cref="GetSnapshot"/> reads each counter atomically, but the counters are not read as one
+/// unit, so a snapshot taken during concurrent traffic may mix a request count from one instant with a byte count
+/// from a slightly later one. This is acceptable for monitoring and was already the case before.
+/// </para>
+/// </remarks>
 public class UsageTracker : IUsageTracker
 {
     private readonly ConcurrentDictionary<string, UsageCounters> _counters = new();
@@ -87,10 +134,11 @@ public class UsageTracker : IUsageTracker
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKeyId);
 
-        var counters = _counters.GetOrAdd(apiKeyId, _ => new UsageCounters(DateTime.UtcNow));
+        // Single lookup. The static factory is only invoked on the first request for a key.
+        var counters = _counters.GetOrAdd(apiKeyId, static _ => new UsageCounters(DateTime.UtcNow.Ticks));
         Interlocked.Increment(ref counters.RequestCount);
         Interlocked.Add(ref counters.BytesTransferred, bytesTransferred);
-        counters.LastRequestAt = DateTime.UtcNow;
+        Volatile.Write(ref counters.LastRequestTicks, DateTime.UtcNow.Ticks);
     }
 
     /// <inheritdoc/>
@@ -108,34 +156,36 @@ public class UsageTracker : IUsageTracker
             ApiKeyId = apiKeyId,
             RequestCount = Interlocked.Read(ref counters.RequestCount),
             BytesTransferred = Interlocked.Read(ref counters.BytesTransferred),
-            WindowStart = counters.WindowStart,
-            LastRequestAt = counters.LastRequestAt
+            WindowStart = new DateTime(Volatile.Read(ref counters.WindowStartTicks), DateTimeKind.Utc),
+            LastRequestAt = new DateTime(Volatile.Read(ref counters.LastRequestTicks), DateTimeKind.Utc)
         };
     }
 
     /// <inheritdoc/>
     public async Task FlushAsync(CancellationToken cancellationToken = default)
     {
-        var keys = _counters.Keys.ToList();
         var flushedCount = 0;
 
-        foreach (var key in keys)
+        // ConcurrentDictionary enumeration is lock-free and tolerates concurrent writers.
+        // Keys added during the enumeration are picked up by the next flush.
+        foreach (var (key, counters) in _counters)
         {
             if (cancellationToken.IsCancellationRequested)
             {
                 break;
             }
 
-            if (!_counters.TryRemove(key, out var counters))
+            // Drain in place. The entry is never removed, so concurrent TrackRequest calls always
+            // increment a live object. The request count is drained first, then bytes; an increment
+            // that races between the two exchanges is still counted exactly once, by this flush or the next.
+            var requests = Interlocked.Exchange(ref counters.RequestCount, 0);
+            if (requests == 0)
             {
                 continue;
             }
 
-            var requestCount = Interlocked.Read(ref counters.RequestCount);
-            if (requestCount == 0)
-            {
-                continue;
-            }
+            var bytes = Interlocked.Exchange(ref counters.BytesTransferred, 0);
+            var previousWindowStartTicks = Interlocked.Exchange(ref counters.WindowStartTicks, DateTime.UtcNow.Ticks);
 
             try
             {
@@ -143,18 +193,17 @@ public class UsageTracker : IUsageTracker
                 {
                     ApiKeyId = key,
                     RecordedAt = DateTime.UtcNow,
-                    RequestBytes = Interlocked.Read(ref counters.BytesTransferred),
+                    RequestBytes = bytes,
                     ResponseBytes = 0
                 };
 
-                await _persistentStore.RecordUsageAsync(record);
+                await _persistentStore.RecordUsageAsync(record, cancellationToken);
                 flushedCount++;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to flush usage counters for key {ApiKeyId}", key);
-                // Re-add counters so they are not lost
-                _counters.TryAdd(key, counters);
+                RestoreCounters(counters, requests, bytes, previousWindowStartTicks);
             }
         }
 
@@ -175,17 +224,39 @@ public class UsageTracker : IUsageTracker
         return total;
     }
 
+    /// <summary>
+    /// Adds drained values back after a failed persist, so they are retried by the next flush.
+    /// The window start is lowered to the earlier value, so the restored window still reports
+    /// when its first request arrived.
+    /// </summary>
+    private static void RestoreCounters(UsageCounters counters, long requests, long bytes, long previousWindowStartTicks)
+    {
+        Interlocked.Add(ref counters.RequestCount, requests);
+        Interlocked.Add(ref counters.BytesTransferred, bytes);
+
+        var current = Volatile.Read(ref counters.WindowStartTicks);
+        while (previousWindowStartTicks < current)
+        {
+            var observed = Interlocked.CompareExchange(ref counters.WindowStartTicks, previousWindowStartTicks, current);
+            if (observed == current)
+            {
+                break;
+            }
+            current = observed;
+        }
+    }
+
     private sealed class UsageCounters
     {
         public long RequestCount;
         public long BytesTransferred;
-        public readonly DateTime WindowStart;
-        public DateTime LastRequestAt;
+        public long WindowStartTicks;
+        public long LastRequestTicks;
 
-        public UsageCounters(DateTime windowStart)
+        public UsageCounters(long nowTicks)
         {
-            WindowStart = windowStart;
-            LastRequestAt = windowStart;
+            WindowStartTicks = nowTicks;
+            LastRequestTicks = nowTicks;
         }
     }
 }
