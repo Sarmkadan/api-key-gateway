@@ -27,6 +27,7 @@ namespace ApiKeyGateway.Controllers;
 [ApiController]
 [Route(Constants.ControllerRoute)]
 [Authorize]
+[TypeFilter(typeof(AdminActionAuditFilter))]
 public sealed class AdminController : ControllerBase
 {
     private static class Constants
@@ -130,6 +131,7 @@ public sealed class AdminController : ControllerBase
     /// Gets current system statistics and metrics.
     /// Shows total keys, active keys, total requests, rate limiting events.
     /// </summary>
+    [AdminAudit(AuditAction.StatsViewed, ResourceId = "system")]
     [HttpGet(Constants.StatsRoute)]
     public IActionResult GetStats()
     {
@@ -151,39 +153,13 @@ public sealed class AdminController : ControllerBase
 
         _logger.LogInformation(Constants.StatsRequestedLogMessage);
 
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = "system",
-                ResourceType = "AdminController",
-                Action = AuditAction.StatsViewed,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for stats view");
-        }
-
         return Ok(stats);
     }
 
     /// <summary>
     /// Exports usage data in CSV format for analysis.
     /// </summary>
+    [AdminAudit(AuditAction.UsageDataExported, ResourceId = "usage-export")]
     [HttpGet(Constants.ExportUsageRoute)]
     public async Task<IActionResult> ExportUsageData(
         [FromQuery] string format = Constants.CsvFormat,
@@ -208,44 +184,13 @@ public sealed class AdminController : ControllerBase
         var fileName = $"{Constants.UsageReportFilePrefix}{now.ToString(Constants.DateFormat)}.{format.ToLowerInvariant()}";
         var contentType = format.ToLowerInvariant() == Constants.CsvFormat ? Constants.CsvContentType : Constants.XmlContentType;
 
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = "usage-export",
-                ResourceType = "AdminController",
-                Action = AuditAction.UsageDataExported,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            // Add export details to audit log changes
-            auditLog.RecordChange("format", null, format);
-            auditLog.RecordChange("startDate", null, startDate?.ToString());
-            auditLog.RecordChange("endDate", null, endDate?.ToString());
-
-            await _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for usage export");
-        }
-
         return File(System.Text.Encoding.UTF8.GetBytes(csv), contentType, fileName);
     }
 
     /// <summary>
     /// Gets the current gateway configuration (non-sensitive values only).
     /// </summary>
+    [AdminAudit(AuditAction.ConfigurationViewed, ResourceId = "gateway-config")]
     [HttpGet(Constants.ConfigurationRoute)]
     public IActionResult GetConfiguration()
     {
@@ -262,70 +207,17 @@ public sealed class AdminController : ControllerBase
 
         _logger.LogInformation(Constants.ConfigurationRequestedLogMessage);
 
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = "gateway-config",
-                ResourceType = "AdminController",
-                Action = AuditAction.ConfigurationViewed,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for configuration view");
-        }
-
         return Ok(config);
     }
 
     /// <summary>
     /// Performs system health checks and returns detailed diagnostics.
     /// </summary>
+    [AdminAudit(AuditAction.DiagnosticsRun, ResourceId = "system-diagnostics")]
     [HttpPost(Constants.DiagnosticsRoute)]
     public async Task<IActionResult> RunDiagnostics()
     {
         _logger.LogInformation(Constants.DiagnosticsInitiatedLogMessage);
-
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = "system-diagnostics",
-                ResourceType = "AdminController",
-                Action = AuditAction.DiagnosticsRun,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            await _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for diagnostics run");
-        }
 
         var diagnostics = new
         {
@@ -350,6 +242,7 @@ public sealed class AdminController : ControllerBase
     /// </summary>
     /// <param name="apiKeyId">The API key the override applies to.</param>
     /// <param name="request">The policy name and optional request count / window overrides.</param>
+    [AdminAudit(AuditAction.RateLimitOverrideUpdated, TargetArgument = "apiKeyId")]
     [HttpPut(Constants.RateLimitOverrideRoute)]
     public async Task<IActionResult> SetRateLimitOverride(
         string apiKeyId,
@@ -381,33 +274,6 @@ public sealed class AdminController : ControllerBase
 
         _logger.LogInformation(Constants.RateLimitOverrideUpdatedLogMessage, apiKeyId, request.Policy);
 
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = apiKeyId,
-                ResourceType = "AdminController",
-                Action = AuditAction.RateLimitOverrideUpdated,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            await _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for rate limit override");
-        }
-
         return Ok(new
         {
             apiKeyId,
@@ -434,37 +300,11 @@ public sealed class AdminController : ControllerBase
     /// Clears cache and resets rate limit counters (use with caution).
     /// Emergency operation - should be protected with additional confirmation.
     /// </summary>
+    [AdminAudit(AuditAction.RateLimitsReset, ResourceId = "rate-limits")]
     [HttpPost(Constants.ResetLimitsRoute)]
     public async Task<IActionResult> ResetRateLimits()
     {
         _logger.LogWarning(Constants.ResetLimitsInitiatedLogMessage);
-
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = "rate-limits",
-                ResourceType = "AdminController",
-                Action = AuditAction.RateLimitsReset,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            await _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for rate limits reset");
-        }
 
         return Ok(new { message = Constants.ResetLimitsMessage });
     }
@@ -472,6 +312,7 @@ public sealed class AdminController : ControllerBase
     /// <summary>
     /// Searches audit logs by action and time range.
     /// </summary>
+    [AdminAudit(AuditAction.AuditLogsSearched, ResourceId = "audit-search")]
     [HttpGet(Constants.AuditSearchRoute)]
     public async Task<IActionResult> SearchAuditLogs(
         [FromQuery] string? action,
@@ -497,83 +338,19 @@ public sealed class AdminController : ControllerBase
 
         var logs = await _auditLogRepository.SearchAsync(parsedAction, fromUtc.Value, toUtc.Value, limit);
 
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = "audit-search",
-                ResourceType = "AdminController",
-                Action = AuditAction.AuditLogsSearched,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            // Add search details to audit log changes
-            auditLog.RecordChange("action", null, action);
-            auditLog.RecordChange("fromUtc", null, fromUtc?.ToString());
-            auditLog.RecordChange("toUtc", null, toUtc?.ToString());
-            auditLog.RecordChange("limit", null, limit.ToString());
-
-            await _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for audit search");
-        }
-
         return Ok(logs);
     }
 
     /// <summary>
     /// Exports audit logs for a specific resource as XML.
     /// </summary>
+    [AdminAudit(AuditAction.AuditLogsExportedByResource, TargetArgument = "resourceId")]
     [HttpGet(Constants.AuditExportResourceRoute)]
     public async Task<IActionResult> ExportAuditLogsByResource(
         [FromRoute] string resourceId,
         [FromQuery] int limit = Constants.DefaultAuditLogLimit)
     {
         _logger.LogInformation(Constants.ExportResourceAuditLogsLogMessage, resourceId);
-
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = resourceId,
-                ResourceType = "AdminController",
-                Action = AuditAction.AuditLogsExportedByResource,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            // Add export details to audit log changes
-            auditLog.RecordChange("resourceId", null, resourceId);
-            auditLog.RecordChange("limit", null, limit.ToString());
-            auditLog.RecordChange("format", null, "XML");
-
-            await _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for audit logs export by resource");
-        }
 
         var xml = await _auditLogRepository.ExportByResourceIdToXmlAsync(resourceId, limit);
         var fileName = $"{Constants.AuditLogsFilePrefix}{resourceId}-{DateTime.UtcNow.ToString(Constants.DateFormat)}{Constants.XmlFileExtension}";
@@ -584,6 +361,7 @@ public sealed class AdminController : ControllerBase
     /// <summary>
     /// Exports audit logs for a time period as XML.
     /// </summary>
+    [AdminAudit(AuditAction.AuditLogsExportedByPeriod, ResourceId = "audit-export-period")]
     [HttpGet(Constants.AuditExportPeriodRoute)]
     public async Task<IActionResult> ExportAuditLogsByPeriod(
         [FromQuery] DateTime startDate,
@@ -591,39 +369,6 @@ public sealed class AdminController : ControllerBase
         [FromQuery] int limit = Constants.DefaultAuditLogLimit)
     {
         _logger.LogInformation(Constants.ExportPeriodAuditLogsLogMessage, startDate, endDate);
-
-        // Log admin action for audit
-        try
-        {
-            var actorId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ??
-                         User.FindFirst("api_key_id")?.Value ??
-                         User.Identity?.Name ??
-                         "unknown";
-
-            var auditLog = new AuditLog
-            {
-                Id = Guid.NewGuid().ToString(),
-                ResourceId = $"audit-export-{startDate:yyyyMMdd}-{endDate:yyyyMMdd}",
-                ResourceType = "AdminController",
-                Action = AuditAction.AuditLogsExportedByPeriod,
-                PerformedBy = actorId,
-                PerformedAt = DateTime.UtcNow,
-                IsSuccess = true
-            };
-
-            // Add export details to audit log changes
-            auditLog.RecordChange("startDate", null, startDate.ToString());
-            auditLog.RecordChange("endDate", null, endDate.ToString());
-            auditLog.RecordChange("limit", null, limit.ToString());
-            auditLog.RecordChange("format", null, "XML");
-
-            await _auditLogRepository.CreateAsync(auditLog);
-        }
-        catch (Exception ex)
-        {
-            // Don't fail the request if audit logging fails
-            _logger.LogWarning(ex, "Failed to create audit log for audit logs export by period");
-        }
 
         if (endDate < startDate)
         {
