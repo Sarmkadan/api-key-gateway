@@ -4,7 +4,7 @@
 // Manages audit logging for compliance and security monitoring
 // =============================================================================
 
-using System.Collections.Concurrent;
+using System.Threading.Channels;
 using ApiKeyGateway.Domain.Models;
 using ApiKeyGateway.Repositories;
 using ApiKeyGateway.Utilities;
@@ -62,23 +62,43 @@ public interface IAuditLogService : IDisposable
 }
 
 /// <summary>
-/// Default implementation of <see cref="IAuditLogService"/> that queues audit
-/// events and flushes them to persistent storage in batches on a background task.
+/// Default implementation of <see cref="IAuditLogService"/> that hands audit events to a
+/// bounded channel and persists them in batches on a background flusher task.
 /// </summary>
+/// <remarks>
+/// Entries are never dropped. When the channel is full, <see cref="LogAsync"/> waits for
+/// capacity (backpressure). Entries whose write fails stay buffered and are retried.
+/// <see cref="Dispose()"/> completes the channel, drains it, and makes one final write attempt;
+/// anything still unsaved after that is reported as an error.
+/// </remarks>
 public class AuditLogService : IAuditLogService
 {
+    private const int ChannelCapacity = 10_000;
+    private const int BatchSize = 50;
+
+    private static readonly TimeSpan FlushInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RetryBackoff = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(10);
+
     private readonly IAuditLogRepository _repository;
     private readonly ILogger<AuditLogService> _logger;
-    private readonly ConcurrentQueue<AuditLog> _logQueue = new ConcurrentQueue<AuditLog>();
-    private readonly CancellationTokenSource _cancellationTokenSource = new CancellationTokenSource();
-    private readonly Task _flushTask;
-    private readonly TimeSpan _flushInterval = TimeSpan.FromSeconds(5);
-    private readonly int _batchSize = 50;
+    private readonly Channel<AuditLog> _channel;
+    private readonly CancellationTokenSource _shutdownTokenSource = new CancellationTokenSource();
+
+    // Entries taken from the channel that are not yet persisted (failed writes and the current batch).
+    // Reused across flushes to avoid per-flush allocation. Guarded by _flushLock.
+    private readonly List<AuditLog> _pending = new List<AuditLog>(BatchSize);
+    private readonly SemaphoreSlim _flushLock = new SemaphoreSlim(1, 1);
+
+    // Guards flusher startup and disposal so no flusher starts after Dispose has read the task.
+    private readonly object _lifecycleLock = new object();
+    private Task? _flushTask;
     private bool _disposed;
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="AuditLogService"/> class and
-    /// starts the background flusher.
+    /// Initializes a new instance of the <see cref="AuditLogService"/> class. The background
+    /// flusher starts lazily on the first <see cref="LogAsync"/>, so instances that never
+    /// audit allocate no task.
     /// </summary>
     /// <param name="repository">The repository used to persist audit logs.</param>
     /// <param name="logger">The logger used to record service activity.</param>
@@ -88,94 +108,241 @@ public class AuditLogService : IAuditLogService
         _repository = repository ?? throw new ArgumentNullException(nameof(repository));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
-        // Start background flusher
-        _flushTask = Task.Run(FlushLogsAsync);
+        _channel = Channel.CreateBounded<AuditLog>(new BoundedChannelOptions(ChannelCapacity)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleWriter = false,
+            SingleReader = false // FlushAsync reads from the channel as well as the flusher
+        });
     }
 
     /// <summary>
-    /// Logs an audit event. Persistence failures are logged and swallowed so a
-    /// broken audit store never takes down the request flow being audited.
+    /// Logs an audit event by placing it on the background channel. Returns once the entry is
+    /// buffered; it does not wait for storage. If the channel is full, waits for capacity rather
+    /// than dropping the entry. If the service is shutting down, persists the entry directly.
+    /// Persistence failures are logged and swallowed so a broken audit store never takes down
+    /// the request flow being audited.
     /// </summary>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="log"/> is null.</exception>
     public async Task LogAsync(AuditLog log)
     {
         ArgumentNullException.ThrowIfNull(log);
 
-        // Add to queue instead of writing immediately
-        _logQueue.Enqueue(log);
+        EnsureFlusherStarted();
+
+        if (_channel.Writer.TryWrite(log))
+        {
+            return;
+        }
+
+        await EnqueueWaitingForCapacityAsync(log);
     }
 
     /// <summary>
-    /// Background task that periodically flushes logs from the queue to persistent storage
+    /// Starts the background flusher on first use. No flusher is started once disposal has begun.
     /// </summary>
-    private async Task FlushLogsAsync()
+    private void EnsureFlusherStarted()
     {
-        while (!_cancellationTokenSource.Token.IsCancellationRequested)
+        if (Volatile.Read(ref _flushTask) is not null)
         {
+            return;
+        }
+
+        lock (_lifecycleLock)
+        {
+            if (_flushTask is null && !_disposed)
+            {
+                Volatile.Write(ref _flushTask, Task.Run(RunFlusherAsync));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Waits for room in a full channel. Falls back to a direct write once the channel has been
+    /// completed by <see cref="Dispose(bool)"/>.
+    /// </summary>
+    private async Task EnqueueWaitingForCapacityAsync(AuditLog log)
+    {
+        try
+        {
+            await _channel.Writer.WriteAsync(log).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException)
+        {
+            _logger.LogDebug("Audit service is shutting down; persisting audit log {AuditLogId} directly", log.Id);
             try
             {
-                await Task.Delay(_flushInterval, _cancellationTokenSource.Token);
-                await FlushBatchAsync();
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected during shutdown
-                break;
+                await _repository.CreateAsync(log).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error during audit log batch flush");
-                await Task.Delay(TimeSpan.FromSeconds(1), _cancellationTokenSource.Token); // Backoff on error
+                _logger.LogError(ex, "Failed to persist audit log {AuditLogId} during shutdown", log.Id);
             }
         }
     }
 
     /// <summary>
-    /// Flushes a batch of logs from the queue to persistent storage
+    /// Background loop that moves entries from the channel into batches and writes them.
+    /// Runs until the channel is completed and drained, or until shutdown is requested while
+    /// a write is failing (in which case <see cref="Dispose(bool)"/> makes the final attempt).
     /// </summary>
-    private async Task FlushBatchAsync()
+    private async Task RunFlusherAsync()
     {
-        var batch = new List<AuditLog>(_batchSize);
+        var reader = _channel.Reader;
 
-        // Dequeue up to batch size
-        while (batch.Count < _batchSize && _logQueue.TryDequeue(out var log))
+        while (true)
         {
-            batch.Add(log);
+            try
+            {
+                if (!await RunFlushCycleAsync(reader).ConfigureAwait(false))
+                {
+                    break;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unexpected error in audit log flusher");
+
+                if (IsShuttingDown)
+                {
+                    break;
+                }
+
+                await Task.Delay(RetryBackoff).ConfigureAwait(false);
+            }
         }
 
-        if (batch.Count == 0)
+        _logger.LogDebug("Audit log flusher stopped");
+    }
+
+    /// <summary>
+    /// Performs one flusher iteration. Returns <c>false</c> when the flusher should stop.
+    /// </summary>
+    private async Task<bool> RunFlushCycleAsync(ChannelReader<AuditLog> reader)
+    {
+        var buffered = await FillPendingFromChannelAsync(reader, BatchSize).ConfigureAwait(false);
+
+        if (buffered == 0)
         {
-            return; // No logs to flush
+            // Nothing buffered: sleep until an entry arrives, or stop when the channel is completed and empty.
+            return await reader.WaitToReadAsync().ConfigureAwait(false);
         }
 
+        if (buffered < BatchSize)
+        {
+            // Let a partial batch fill up. Shutdown cuts this short.
+            await DelayUnlessShuttingDownAsync(FlushInterval).ConfigureAwait(false);
+            await FillPendingFromChannelAsync(reader, BatchSize).ConfigureAwait(false);
+        }
+
+        if (await WritePendingAsync().ConfigureAwait(false) == 0)
+        {
+            return true;
+        }
+
+        if (IsShuttingDown)
+        {
+            return false; // Dispose makes the final attempt and reports anything still unsaved
+        }
+
+        await Task.Delay(RetryBackoff).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
+    /// Moves entries from the channel into the pending buffer until it holds <paramref name="limit"/> entries.
+    /// </summary>
+    /// <returns>The number of entries pending after the move.</returns>
+    private async Task<int> FillPendingFromChannelAsync(ChannelReader<AuditLog> reader, int limit)
+    {
+        await _flushLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            // Write batch to repository
-            foreach (var log in batch)
+            while (_pending.Count < limit && reader.TryRead(out var log))
             {
-                await _repository.CreateAsync(log);
+                _pending.Add(log);
             }
 
-            _logger.LogDebug("Flushed {Count} audit logs to persistent storage", batch.Count);
+            return _pending.Count;
         }
-        catch (Exception ex)
+        finally
         {
-            _logger.LogError(ex, "Failed to flush {Count} audit logs to persistent storage", batch.Count);
-
-            // If batch write fails, requeue the logs for retry
-            foreach (var log in batch)
-            {
-                _logQueue.Enqueue(log);
-            }
+            _flushLock.Release();
         }
     }
 
     /// <summary>
-    /// Forces an immediate flush of all queued logs
+    /// Writes the pending entries in order. Entries that were written are removed; on failure the
+    /// unwritten entries stay pending so they are retried and never silently dropped.
+    /// </summary>
+    /// <returns>The number of entries still pending. Zero means everything was persisted.</returns>
+    private async Task<int> WritePendingAsync()
+    {
+        await _flushLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_pending.Count == 0)
+            {
+                return 0;
+            }
+
+            var written = 0;
+            try
+            {
+                for (; written < _pending.Count; written++)
+                {
+                    await _repository.CreateAsync(_pending[written]).ConfigureAwait(false);
+                }
+
+                _logger.LogDebug("Flushed {Count} audit logs to persistent storage", written);
+                _pending.Clear();
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                _pending.RemoveRange(0, written);
+                _logger.LogError(ex, "Failed to flush {Count} audit logs to persistent storage; they will be retried", _pending.Count);
+                return _pending.Count;
+            }
+        }
+        finally
+        {
+            _flushLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Writes everything currently queued (in batches of up to 50), returning early if a write fails.
+    /// Failed entries stay pending for the background flusher to retry.
     /// </summary>
     public async Task FlushAsync()
     {
-        await FlushBatchAsync();
+        while (true)
+        {
+            if (await FillPendingFromChannelAsync(_channel.Reader, BatchSize).ConfigureAwait(false) == 0)
+            {
+                return;
+            }
+
+            if (await WritePendingAsync().ConfigureAwait(false) > 0)
+            {
+                return;
+            }
+        }
+    }
+
+    private bool IsShuttingDown => _shutdownTokenSource.IsCancellationRequested;
+
+    private async Task DelayUnlessShuttingDownAsync(TimeSpan delay)
+    {
+        try
+        {
+            await Task.Delay(delay, _shutdownTokenSource.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown requested: continue without waiting
+        }
     }
 
     /// <summary>
@@ -274,41 +441,69 @@ public class AuditLogService : IAuditLogService
     /// </summary>
     protected virtual void Dispose(bool disposing)
     {
-        if (_disposed)
+        if (!disposing)
         {
             return;
         }
 
-        if (disposing)
+        Task? flushTask;
+        lock (_lifecycleLock)
         {
-            // Signal cancellation and wait for flusher to complete
-            _cancellationTokenSource.Cancel();
-
-            try
+            if (_disposed)
             {
-                // Wait for current flush to complete
-                _flushTask?.Wait(TimeSpan.FromSeconds(10));
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error while waiting for audit log flusher to complete");
+                return;
             }
 
-            // Flush any remaining logs
-            _flushTask?.Dispose();
-            _cancellationTokenSource.Dispose();
-
-            // Force final flush of any remaining logs
-            try
-            {
-                FlushAsync().GetAwaiter().GetResult();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error during final audit log flush on disposal");
-            }
+            _disposed = true;
+            flushTask = _flushTask;
         }
 
-        _disposed = true;
+        // Stop accepting channel writes: LogAsync calls that arrive from now on persist directly.
+        // Entries already in the channel are drained by the flusher.
+        _channel.Writer.TryComplete();
+
+        // Cut short any linger or backoff so the flusher drains the channel now.
+        _shutdownTokenSource.Cancel();
+
+        try
+        {
+            if (flushTask is not null && !flushTask.Wait(ShutdownTimeout))
+            {
+                _logger.LogError("Audit log flusher did not finish within {Timeout}; final flush will be attempted", ShutdownTimeout);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error while waiting for audit log flusher to complete");
+        }
+
+        try
+        {
+            // Final attempt for anything the flusher did not persist (store was failing, or flusher timed out).
+            var unsaved = PersistRemainingAsync().GetAwaiter().GetResult();
+            if (unsaved > 0)
+            {
+                _logger.LogError("{Count} audit logs could not be persisted during shutdown", unsaved);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error during final audit log flush on disposal");
+        }
+
+        if (flushTask is null || flushTask.IsCompleted)
+        {
+            _shutdownTokenSource.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Moves every entry still in the channel into the pending buffer and attempts one write of them.
+    /// </summary>
+    /// <returns>The number of entries still pending after the attempt.</returns>
+    private async Task<int> PersistRemainingAsync()
+    {
+        await FillPendingFromChannelAsync(_channel.Reader, int.MaxValue).ConfigureAwait(false);
+        return await WritePendingAsync().ConfigureAwait(false);
     }
 }
