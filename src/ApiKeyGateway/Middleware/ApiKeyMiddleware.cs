@@ -84,7 +84,10 @@ public class ApiKeyMiddleware
         GatewayMetrics.RequestsAllowed.Add(1);
 
         // Track usage
-        _usageTracker?.TrackRequest(apiKey);
+        if (_usageTracker is not null)
+        {
+            await _usageTracker.TrackRequestAsync(apiKey);
+        }
 
         var startTimestamp = TimeProvider.System.GetTimestamp();
 

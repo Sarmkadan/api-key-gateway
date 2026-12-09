@@ -16,9 +16,10 @@ namespace ApiKeyGateway.Services;
 public interface IUsageTracker
 {
     /// <summary>
-    /// Increments the request counter for the given API key.
+    /// Increments the request counter for the given API key. This is the request hot path: it
+    /// touches only in-memory state, so the returned <see cref="ValueTask"/> is always already completed.
     /// </summary>
-    void TrackRequest(string apiKeyId, long bytesTransferred = 0);
+    ValueTask TrackRequestAsync(string apiKeyId, long bytesTransferred = 0);
 
     /// <summary>
     /// Returns the current in-memory snapshot of usage for an API key.
@@ -27,8 +28,9 @@ public interface IUsageTracker
 
     /// <summary>
     /// Flushes all accumulated counters to the persistent store and resets them.
+    /// Completes synchronously when there is no pending traffic.
     /// </summary>
-    Task FlushAsync(CancellationToken cancellationToken = default);
+    ValueTask FlushAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Returns the total number of requests tracked since the last flush.
@@ -130,7 +132,12 @@ public class UsageTracker : IUsageTracker
     }
 
     /// <inheritdoc/>
-    public void TrackRequest(string apiKeyId, long bytesTransferred = 0)
+    /// <remarks>
+    /// Not an <c>async</c> method on purpose: argument validation throws synchronously, and the
+    /// returned <see cref="ValueTask"/> is <see cref="ValueTask.CompletedTask"/>, so the hot path
+    /// allocates nothing.
+    /// </remarks>
+    public ValueTask TrackRequestAsync(string apiKeyId, long bytesTransferred = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKeyId);
 
@@ -139,6 +146,8 @@ public class UsageTracker : IUsageTracker
         Interlocked.Increment(ref counters.RequestCount);
         Interlocked.Add(ref counters.BytesTransferred, bytesTransferred);
         Volatile.Write(ref counters.LastRequestTicks, DateTime.UtcNow.Ticks);
+
+        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc/>
@@ -162,7 +171,11 @@ public class UsageTracker : IUsageTracker
     }
 
     /// <inheritdoc/>
-    public async Task FlushAsync(CancellationToken cancellationToken = default)
+    /// <remarks>
+    /// Only the persistence call is awaited, and it is awaited with <c>ConfigureAwait(false)</c>.
+    /// When no key has pending traffic the method finishes without suspending.
+    /// </remarks>
+    public async ValueTask FlushAsync(CancellationToken cancellationToken = default)
     {
         var flushedCount = 0;
 
@@ -175,7 +188,7 @@ public class UsageTracker : IUsageTracker
                 break;
             }
 
-            // Drain in place. The entry is never removed, so concurrent TrackRequest calls always
+            // Drain in place. The entry is never removed, so concurrent TrackRequestAsync calls always
             // increment a live object. The request count is drained first, then bytes; an increment
             // that races between the two exchanges is still counted exactly once, by this flush or the next.
             var requests = Interlocked.Exchange(ref counters.RequestCount, 0);
@@ -197,7 +210,7 @@ public class UsageTracker : IUsageTracker
                     ResponseBytes = 0
                 };
 
-                await _persistentStore.RecordUsageAsync(record, cancellationToken);
+                await _persistentStore.RecordUsageAsync(record, cancellationToken).ConfigureAwait(false);
                 flushedCount++;
             }
             catch (Exception ex)

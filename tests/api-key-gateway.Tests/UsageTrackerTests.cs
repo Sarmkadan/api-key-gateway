@@ -14,7 +14,8 @@ namespace ApiKeyGateway.Tests;
 
 /// <summary>
 /// Tests for <see cref="UsageTracker"/>: counter accumulation, drain-on-flush,
-/// restore-on-failure, and the no-lost-updates guarantee under concurrent tracking.
+/// restore-on-failure, synchronous completion of the hot path, and the no-lost-updates
+/// guarantee under concurrent tracking.
 /// </summary>
 public class UsageTrackerTests
 {
@@ -45,25 +46,36 @@ public class UsageTrackerTests
     [InlineData(null)]
     [InlineData("")]
     [InlineData("   ")]
-    public void TrackRequest_NullOrWhitespaceKey_ThrowsArgumentException(string? apiKeyId)
+    public async Task TrackRequestAsync_NullOrWhitespaceKey_ThrowsArgumentException(string? apiKeyId)
     {
-        // Arrange / Act
-        var act = () => _sut.TrackRequest(apiKeyId!);
+        // Arrange
+        var act = async () => await _sut.TrackRequestAsync(apiKeyId!);
 
-        // Assert
-        act.Should().Throw<ArgumentException>();
+        // Act / Assert
+        await act.Should().ThrowAsync<ArgumentException>();
     }
 
     [Fact]
-    public void TrackRequest_MultipleCalls_AccumulatesRequestsAndBytes()
+    public void TrackRequestAsync_HotPath_CompletesSynchronously()
+    {
+        // Arrange / Act
+        var pending = _sut.TrackRequestAsync("key-1", 10);
+
+        // Assert: no allocation-backed Task and no suspension on the request path
+        pending.IsCompletedSuccessfully.Should().BeTrue();
+        _sut.GetSnapshot("key-1").RequestCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task TrackRequestAsync_MultipleCalls_AccumulatesRequestsAndBytes()
     {
         // Arrange
         const string keyId = "key-1";
 
         // Act
-        _sut.TrackRequest(keyId, 100);
-        _sut.TrackRequest(keyId, 250);
-        _sut.TrackRequest(keyId);
+        await _sut.TrackRequestAsync(keyId, 100);
+        await _sut.TrackRequestAsync(keyId, 250);
+        await _sut.TrackRequestAsync(keyId);
 
         // Assert
         var snapshot = _sut.GetSnapshot(keyId);
@@ -90,9 +102,9 @@ public class UsageTrackerTests
     public async Task FlushAsync_WithPendingTraffic_PersistsSummedBytesAndDrainsCounters()
     {
         // Arrange
-        _sut.TrackRequest("key-1", 100);
-        _sut.TrackRequest("key-1", 50);
-        _sut.TrackRequest("key-2", 10);
+        await _sut.TrackRequestAsync("key-1", 100);
+        await _sut.TrackRequestAsync("key-1", 50);
+        await _sut.TrackRequestAsync("key-2", 10);
 
         // Act
         await _sut.FlushAsync();
@@ -113,12 +125,14 @@ public class UsageTrackerTests
     }
 
     [Fact]
-    public async Task FlushAsync_NoPendingTraffic_DoesNotPersist()
+    public async Task FlushAsync_NoPendingTraffic_DoesNotPersistAndCompletesSynchronously()
     {
         // Arrange / Act
-        await _sut.FlushAsync();
+        var flush = _sut.FlushAsync();
 
         // Assert
+        flush.IsCompletedSuccessfully.Should().BeTrue();
+        await flush;
         _persistentStoreMock.Verify(
             s => s.RecordUsageAsync(It.IsAny<UsageRecord>(), It.IsAny<CancellationToken>()),
             Times.Never);
@@ -128,11 +142,11 @@ public class UsageTrackerTests
     public async Task FlushAsync_AfterDrain_NewTrafficIsCountedInNextFlush()
     {
         // Arrange
-        _sut.TrackRequest("key-1", 100);
+        await _sut.TrackRequestAsync("key-1", 100);
         await _sut.FlushAsync();
 
         // Act
-        _sut.TrackRequest("key-1", 40);
+        await _sut.TrackRequestAsync("key-1", 40);
         await _sut.FlushAsync();
 
         // Assert
@@ -152,8 +166,8 @@ public class UsageTrackerTests
             .ThrowsAsync(new InvalidOperationException("db down"))
             .Returns(Task.CompletedTask);
 
-        _sut.TrackRequest("key-1", 100);
-        _sut.TrackRequest("key-1", 25);
+        await _sut.TrackRequestAsync("key-1", 100);
+        await _sut.TrackRequestAsync("key-1", 25);
 
         // Act
         await _sut.FlushAsync();   // fails, counters must come back
@@ -179,19 +193,18 @@ public class UsageTrackerTests
         var failFirst = true;
         _persistentStoreMock
             .Setup(s => s.RecordUsageAsync(It.IsAny<UsageRecord>(), It.IsAny<CancellationToken>()))
-            .Returns<UsageRecord, CancellationToken>((record, _) =>
+            .Returns<UsageRecord, CancellationToken>(async (record, _) =>
             {
                 if (failFirst)
                 {
                     failFirst = false;
-                    _sut.TrackRequest("key-1", 7);
+                    await _sut.TrackRequestAsync("key-1", 7);
                     throw new InvalidOperationException("db down");
                 }
                 persisted.Add(record);
-                return Task.CompletedTask;
             });
 
-        _sut.TrackRequest("key-1", 100);
+        await _sut.TrackRequestAsync("key-1", 100);
 
         // Act
         await _sut.FlushAsync();
@@ -220,11 +233,11 @@ public class UsageTrackerTests
 
         using var stop = new CancellationTokenSource();
         var producerTasks = Enumerable.Range(0, producers)
-            .Select(_ => Task.Run(() =>
+            .Select(_ => Task.Run(async () =>
             {
                 for (var i = 0; i < requestsPerProducer; i++)
                 {
-                    _sut.TrackRequest("key-1", 1);
+                    await _sut.TrackRequestAsync("key-1", 1);
                 }
             }))
             .ToArray();
@@ -253,7 +266,7 @@ public class UsageTrackerTests
     public async Task FlushAsync_CancelledBeforeStart_PersistsNothingAndKeepsCounters()
     {
         // Arrange
-        _sut.TrackRequest("key-1", 10);
+        await _sut.TrackRequestAsync("key-1", 10);
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
