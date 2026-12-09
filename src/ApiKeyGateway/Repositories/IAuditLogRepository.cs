@@ -44,16 +44,18 @@ public interface IAuditLogRepository
     /// <param name="fromUtc">The start of the UTC time range</param>
     /// <param name="toUtc">The end of the UTC time range</param>
     /// <param name="limit">The maximum number of entries to return</param>
+    /// <param name="cancellationToken">Cancels the database query; an <see cref="OperationCanceledException"/> is thrown if it fires.</param>
     /// <returns>The matching audit log entries</returns>
-    Task<List<AuditLog>> SearchAsync(AuditAction action, DateTime fromUtc, DateTime toUtc, int limit = 100);
+    Task<List<AuditLog>> SearchAsync(AuditAction action, DateTime fromUtc, DateTime toUtc, int limit = 100, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Exports audit logs for a specific resource as XML
     /// </summary>
     /// <param name="resourceId">The resource identifier to filter by</param>
     /// <param name="limit">The maximum number of entries to export</param>
+    /// <param name="cancellationToken">Cancels the database query; an <see cref="OperationCanceledException"/> is thrown if it fires.</param>
     /// <returns>The audit logs serialized as XML</returns>
-    Task<string> ExportByResourceIdToXmlAsync(string resourceId, int limit = 100);
+    Task<string> ExportByResourceIdToXmlAsync(string resourceId, int limit = 100, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Exports audit logs for a time period as XML
@@ -61,6 +63,7 @@ public interface IAuditLogRepository
     /// <param name="startDate">The start of the time period</param>
     /// <param name="endDate">The end of the time period</param>
     /// <param name="limit">The maximum number of entries to export</param>
+    /// <param name="cancellationToken">Cancels the database query; an <see cref="OperationCanceledException"/> is thrown if it fires.</param>
     /// <returns>The audit logs serialized as XML</returns>
-    Task<string> ExportByDateRangeToXmlAsync(DateTime startDate, DateTime endDate, int limit = 100);
+    Task<string> ExportByDateRangeToXmlAsync(DateTime startDate, DateTime endDate, int limit = 100, CancellationToken cancellationToken = default);
 }

@@ -155,7 +155,7 @@ public class AuditLogRepository : IAuditLogRepository
     /// <summary>
     /// Searches audit logs by action and time range.
     /// </summary>
-    public async Task<List<AuditLog>> SearchAsync(AuditAction action, DateTime fromUtc, DateTime toUtc, int limit = 100)
+    public async Task<List<AuditLog>> SearchAsync(AuditAction action, DateTime fromUtc, DateTime toUtc, int limit = 100, CancellationToken cancellationToken = default)
     {
         if (limit <= 0)
         {
@@ -179,15 +179,19 @@ public class AuditLogRepository : IAuditLogRepository
             cmd.Parameters.Add(CreateParameter("@Limit", limit));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
 
-            while (await reader.ReadAsync())
+            while (await reader.ReadAsync(cancellationToken))
             {
                 logs.Add(MapFromReader(reader));
             }
 
             await _connection.CloseAsync();
             return logs;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -226,7 +230,7 @@ public class AuditLogRepository : IAuditLogRepository
     /// <summary>
     /// Exports audit logs for a specific resource as XML
     /// </summary>
-    public async Task<string> ExportByResourceIdToXmlAsync(string resourceId, int limit = 100)
+    public async Task<string> ExportByResourceIdToXmlAsync(string resourceId, int limit = 100, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(resourceId))
         {
@@ -253,9 +257,9 @@ public class AuditLogRepository : IAuditLogRepository
             cmd.Parameters.Add(CreateParameter("@Limit", limit));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
 
-            while (await reader.ReadAsync())
+            while (await reader.ReadAsync(cancellationToken))
             {
                 logs.Add(MapFromReader(reader));
             }
@@ -263,6 +267,10 @@ public class AuditLogRepository : IAuditLogRepository
             await _connection.CloseAsync();
 
             return XmlExportHelper.ToXml(logs, "AuditLogs");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -274,7 +282,7 @@ public class AuditLogRepository : IAuditLogRepository
     /// <summary>
     /// Exports audit logs for a time period as XML
     /// </summary>
-    public async Task<string> ExportByDateRangeToXmlAsync(DateTime startDate, DateTime endDate, int limit = 100)
+    public async Task<string> ExportByDateRangeToXmlAsync(DateTime startDate, DateTime endDate, int limit = 100, CancellationToken cancellationToken = default)
     {
         if (endDate < startDate)
         {
@@ -302,9 +310,9 @@ public class AuditLogRepository : IAuditLogRepository
             cmd.Parameters.Add(CreateParameter("@Limit", limit));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
+            using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
 
-            while (await reader.ReadAsync())
+            while (await reader.ReadAsync(cancellationToken))
             {
                 logs.Add(MapFromReader(reader));
             }
@@ -312,6 +320,10 @@ public class AuditLogRepository : IAuditLogRepository
             await _connection.CloseAsync();
 
             return XmlExportHelper.ToXml(logs, "AuditLogs");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

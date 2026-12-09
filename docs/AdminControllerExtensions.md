@@ -8,7 +8,7 @@ Extension methods for `AdminController` that expose administrative operations fo
 
 Retrieves a comprehensive set of statistics about the API key gateway's current operational state.
 
-- **Returns**: `IActionResult` containing a structured response with detailed statistics.
+- **Returns**: `Task<IActionResult>` containing a structured response with detailed statistics.
 - **Throws**: May throw if underlying services (e.g., metrics, audit logs) are unavailable.
 
 ### `ExportApiKeysAsync`
@@ -97,7 +97,7 @@ Aggregated performance metrics for the gateway.
 [HttpGet("stats")]
 public async Task<IActionResult> GetSystemStats()
 {
-    var result = AdminControllerExtensions.GetDetailedStats(this);
+    var result = await AdminControllerExtensions.GetDetailedStats(this);
     if (result is OkObjectResult okResult)
     {
         var stats = (okResult.Value as dynamic).Stats;

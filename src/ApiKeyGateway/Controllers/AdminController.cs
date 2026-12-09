@@ -133,7 +133,7 @@ public sealed class AdminController : ControllerBase
     /// </summary>
     [AdminAudit(AuditAction.StatsViewed, ResourceId = "system")]
     [HttpGet(Constants.StatsRoute)]
-    public IActionResult GetStats()
+    public async Task<IActionResult> GetStats()
     {
         var metrics = _metricsService.GetSnapshot();
 
@@ -192,7 +192,7 @@ public sealed class AdminController : ControllerBase
     /// </summary>
     [AdminAudit(AuditAction.ConfigurationViewed, ResourceId = "gateway-config")]
     [HttpGet(Constants.ConfigurationRoute)]
-    public IActionResult GetConfiguration()
+    public async Task<IActionResult> GetConfiguration()
     {
         var config = new
         {
@@ -318,7 +318,8 @@ public sealed class AdminController : ControllerBase
         [FromQuery] string? action,
         [FromQuery] DateTime? fromUtc,
         [FromQuery] DateTime? toUtc,
-        [FromQuery] int limit = Constants.DefaultAuditLogLimit)
+        [FromQuery] int limit = Constants.DefaultAuditLogLimit,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(action) ||
             !Enum.TryParse<AuditAction>(action, Constants.IgnoreActionCase, out var parsedAction))
@@ -336,7 +337,7 @@ public sealed class AdminController : ControllerBase
             return BadRequest(new { error = Constants.InvalidAuditDateRangeError });
         }
 
-        var logs = await _auditLogRepository.SearchAsync(parsedAction, fromUtc.Value, toUtc.Value, limit);
+        var logs = await _auditLogRepository.SearchAsync(parsedAction, fromUtc.Value, toUtc.Value, limit, cancellationToken);
 
         return Ok(logs);
     }
@@ -348,11 +349,12 @@ public sealed class AdminController : ControllerBase
     [HttpGet(Constants.AuditExportResourceRoute)]
     public async Task<IActionResult> ExportAuditLogsByResource(
         [FromRoute] string resourceId,
-        [FromQuery] int limit = Constants.DefaultAuditLogLimit)
+        [FromQuery] int limit = Constants.DefaultAuditLogLimit,
+        CancellationToken cancellationToken = default)
     {
         _logger.LogInformation(Constants.ExportResourceAuditLogsLogMessage, resourceId);
 
-        var xml = await _auditLogRepository.ExportByResourceIdToXmlAsync(resourceId, limit);
+        var xml = await _auditLogRepository.ExportByResourceIdToXmlAsync(resourceId, limit, cancellationToken);
         var fileName = $"{Constants.AuditLogsFilePrefix}{resourceId}-{DateTime.UtcNow.ToString(Constants.DateFormat)}{Constants.XmlFileExtension}";
 
         return File(System.Text.Encoding.UTF8.GetBytes(xml), Constants.XmlContentType, fileName);
@@ -366,7 +368,8 @@ public sealed class AdminController : ControllerBase
     public async Task<IActionResult> ExportAuditLogsByPeriod(
         [FromQuery] DateTime startDate,
         [FromQuery] DateTime endDate,
-        [FromQuery] int limit = Constants.DefaultAuditLogLimit)
+        [FromQuery] int limit = Constants.DefaultAuditLogLimit,
+        CancellationToken cancellationToken = default)
     {
         _logger.LogInformation(Constants.ExportPeriodAuditLogsLogMessage, startDate, endDate);
 
@@ -375,7 +378,7 @@ public sealed class AdminController : ControllerBase
             return BadRequest(new { error = Constants.EndDateBeforeStartDateError });
         }
 
-        var xml = await _auditLogRepository.ExportByDateRangeToXmlAsync(startDate, endDate, limit);
+        var xml = await _auditLogRepository.ExportByDateRangeToXmlAsync(startDate, endDate, limit, cancellationToken);
         var fileName = $"{Constants.AuditLogsFilePrefix}{startDate.ToString(Constants.DateFormat)}{Constants.DateRangeFileSeparator}{endDate.ToString(Constants.DateFormat)}{Constants.XmlFileExtension}";
 
         return File(System.Text.Encoding.UTF8.GetBytes(xml), Constants.XmlContentType, fileName);

@@ -26,11 +26,11 @@ public static class AdminControllerExtensions
     /// <param name="controller">The admin controller instance</param>
     /// <returns>Action result with detailed statistics</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="controller"/> is null</exception>
-    public static IActionResult GetDetailedStats(this AdminController controller)
+    public static async Task<IActionResult> GetDetailedStats(this AdminController controller)
     {
         ArgumentNullException.ThrowIfNull(controller);
 
-        var statsResult = controller.GetStats();
+        var statsResult = await controller.GetStats();
         return statsResult switch
         {
             OkObjectResult okResult => ProcessStatsResult(okResult, controller),

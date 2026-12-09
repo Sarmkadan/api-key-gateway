@@ -85,6 +85,13 @@ public static class AdminAuditRedactor
         var result = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var (name, value) in arguments)
         {
+            // Request cancellation tokens are infrastructure, not admin input; skip them so the
+            // audit trail does not reflect over CancellationToken members.
+            if (value is CancellationToken)
+            {
+                continue;
+            }
+
             result[name] = Sanitize(name, value);
         }
 

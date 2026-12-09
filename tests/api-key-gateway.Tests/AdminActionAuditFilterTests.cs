@@ -232,6 +232,25 @@ public class AdminActionAuditFilterTests
     }
 
     [Fact]
+    public async Task OnActionExecutionAsync_OmitsCancellationToken_FromAuditChanges()
+    {
+        // Arrange
+        var arguments = new Dictionary<string, object?>
+        {
+            ["format"] = "csv",
+            ["cancellationToken"] = CancellationToken.None
+        };
+
+        // Act
+        await RunAsync(nameof(AdminController.ExportUsageData), arguments);
+
+        // Assert
+        var audit = _queued.Should().ContainSingle().Subject;
+        audit.Changes.Should().ContainKey("format");
+        audit.Changes.Should().NotContainKey("cancellationToken");
+    }
+
+    [Fact]
     public async Task OnActionExecutionAsync_EmitsStructuredScope_WithCorrelationAndActorFields()
     {
         // Act
