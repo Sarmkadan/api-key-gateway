@@ -77,8 +77,11 @@ public static class ServiceCollectionExtensions
         services.AddUsageTrackingStorage(configuration, connectionString);
 
         services.AddScoped<IUsageRepository, UsageRepository>();
-        services.AddScoped<IUsageTrackingService, UsageTrackingService>();
-        services.AddScoped<IUsageTrackingService>(sp =>
+        // Concrete scoped service, resolved per flush and per delegated call by the buffered decorator
+        services.AddScoped<UsageTrackingService>();
+        // The decorator is a singleton: it owns one channel and one flusher for the process and never
+        // captures scoped services; it opens a scope for each unit of work instead.
+        services.AddSingleton<IUsageTrackingService>(sp =>
         {
             var usageOptions = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<UsageTrackingOptions>>().Value;
             var options = new ApiKeyGateway.Services.BufferedUsageTrackingService.BufferedUsageTrackingOptions
@@ -89,8 +92,7 @@ public static class ServiceCollectionExtensions
                 ChannelCapacity = 10000
             };
             return new ApiKeyGateway.Services.BufferedUsageTrackingService(
-                sp.GetRequiredService<IUsageTrackingService>(),
-                sp.GetRequiredService<IUsageRepository>(),
+                sp.GetRequiredService<IServiceScopeFactory>(),
                 options,
                 sp.GetRequiredService<ILogger<ApiKeyGateway.Services.BufferedUsageTrackingService>>()
             );

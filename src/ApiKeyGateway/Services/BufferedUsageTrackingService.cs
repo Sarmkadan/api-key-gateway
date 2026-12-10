@@ -6,6 +6,7 @@
 using System.Threading.Channels;
 using ApiKeyGateway.Domain.Exceptions;
 using ApiKeyGateway.Domain.Models;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ApiKeyGateway.Services;
 
@@ -20,8 +21,9 @@ namespace ApiKeyGateway.Services;
 /// </remarks>
 public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsyncDisposable
 {
-    private readonly IUsageTrackingService _innerService;
-    private readonly IUsageRepository _repository;
+    private readonly IUsageTrackingService? _innerService;
+    private readonly IUsageRepository? _repository;
+    private readonly IServiceScopeFactory? _scopeFactory;
     private readonly BufferedUsageTrackingOptions _options;
     private readonly ILogger<BufferedUsageTrackingService> _logger;
     private readonly CancellationTokenSource _shutdownTokenSource = new();
@@ -74,19 +76,42 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
         _repository = repository ?? throw new ArgumentNullException(nameof(repository));
         _options = options ?? new BufferedUsageTrackingOptions();
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-
-        // Create bounded channel with specified capacity and overflow behavior
-        _channel = System.Threading.Channels.Channel.CreateBounded<UsageRecord>(
-            new BoundedChannelOptions(_options.ChannelCapacity)
-            {
-                FullMode = _options.ChannelFullMode,
-                SingleReader = true,
-                SingleWriter = false
-            });
+        _channel = CreateChannel(_options);
 
         // Start background flusher task
         _flushTask = StartBackgroundFlusherAsync(_shutdownTokenSource.Token);
     }
+
+    /// <summary>
+    /// Initializes a new instance of BufferedUsageTrackingService for dependency injection. The instance
+    /// does not hold scoped services: each flush and each delegated call opens a new scope and resolves
+    /// <see cref="UsageTrackingService"/> and <see cref="IUsageRepository"/> from it, so it can be a singleton.
+    /// </summary>
+    /// <param name="scopeFactory">Creates the scopes that supply the inner service and repository</param>
+    /// <param name="options">Configuration options for buffering; defaults are used when null</param>
+    /// <param name="logger">Logger instance</param>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="scopeFactory"/> or <paramref name="logger"/> is null</exception>
+    public BufferedUsageTrackingService(
+        IServiceScopeFactory scopeFactory,
+        BufferedUsageTrackingOptions? options,
+        ILogger<BufferedUsageTrackingService> logger)
+    {
+        _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
+        _options = options ?? new BufferedUsageTrackingOptions();
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _channel = CreateChannel(_options);
+
+        _flushTask = StartBackgroundFlusherAsync(_shutdownTokenSource.Token);
+    }
+
+    private static Channel<UsageRecord> CreateChannel(BufferedUsageTrackingOptions options)
+        => System.Threading.Channels.Channel.CreateBounded<UsageRecord>(
+            new BoundedChannelOptions(options.ChannelCapacity)
+            {
+                FullMode = options.ChannelFullMode,
+                SingleReader = true,
+                SingleWriter = false
+            });
 
     /// <summary>
     /// Records a usage entry by adding it to the buffer
@@ -107,7 +132,15 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
         {
             // During shutdown, fall back to immediate write
             _logger.LogDebug("Shutdown in progress, falling back to immediate write for API key {ApiKeyId}", record.ApiKeyId);
-            await _innerService.RecordUsageAsync(record, cancellationToken);
+            await using var lease = OpenLease();
+            await lease.Inner.RecordUsageAsync(record, cancellationToken);
+        }
+        catch (ChannelClosedException)
+        {
+            // DisposeAsync completes the writer before cancelling, so late records take the same immediate-write path
+            _logger.LogDebug("Buffer closed, falling back to immediate write for API key {ApiKeyId}", record.ApiKeyId);
+            await using var lease = OpenLease();
+            await lease.Inner.RecordUsageAsync(record, cancellationToken);
         }
         catch (Exception ex)
         {
@@ -125,8 +158,11 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
     /// <param name="cancellationToken">Token to cancel the operation</param>
     /// <returns>Usage statistics</returns>
     /// <exception cref="ValidationException">Thrown if parameters are invalid</exception>
-    public Task<UsageStatistics> GetUsageStatisticsAsync(string apiKeyId, DateTime startDate, DateTime endDate, CancellationToken cancellationToken = default)
-        => _innerService.GetUsageStatisticsAsync(apiKeyId, startDate, endDate, cancellationToken);
+    public async Task<UsageStatistics> GetUsageStatisticsAsync(string apiKeyId, DateTime startDate, DateTime endDate, CancellationToken cancellationToken = default)
+    {
+        await using var lease = OpenLease();
+        return await lease.Inner.GetUsageStatisticsAsync(apiKeyId, startDate, endDate, cancellationToken);
+    }
 
     /// <summary>
     /// Retrieves detailed usage records for an API key
@@ -137,8 +173,11 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
     /// <param name="cancellationToken">Token to cancel the operation</param>
     /// <returns>List of usage records</returns>
     /// <exception cref="ValidationException">Thrown if parameters are invalid</exception>
-    public Task<List<UsageRecord>> GetUsageRecordsAsync(string apiKeyId, DateTime startDate, DateTime endDate, CancellationToken cancellationToken = default)
-        => _innerService.GetUsageRecordsAsync(apiKeyId, startDate, endDate, cancellationToken);
+    public async Task<List<UsageRecord>> GetUsageRecordsAsync(string apiKeyId, DateTime startDate, DateTime endDate, CancellationToken cancellationToken = default)
+    {
+        await using var lease = OpenLease();
+        return await lease.Inner.GetUsageRecordsAsync(apiKeyId, startDate, endDate, cancellationToken);
+    }
 
     /// <summary>
     /// Calculates total bytes transferred by a consumer
@@ -148,8 +187,11 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
     /// <param name="endDate">End date of the range</param>
     /// <param name="cancellationToken">Token to cancel the operation</param>
     /// <returns>Total bytes transferred</returns>
-    public Task<long> GetTotalBytesUsedAsync(string consumerId, DateTime startDate, DateTime endDate, CancellationToken cancellationToken = default)
-        => _innerService.GetTotalBytesUsedAsync(consumerId, startDate, endDate, cancellationToken);
+    public async Task<long> GetTotalBytesUsedAsync(string consumerId, DateTime startDate, DateTime endDate, CancellationToken cancellationToken = default)
+    {
+        await using var lease = OpenLease();
+        return await lease.Inner.GetTotalBytesUsedAsync(consumerId, startDate, endDate, cancellationToken);
+    }
 
     /// <summary>
     /// Retrieves all usage records across all API keys within a date range
@@ -159,8 +201,11 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
     /// <param name="cancellationToken">Token to cancel the operation</param>
     /// <returns>List of usage records</returns>
     /// <exception cref="ValidationException">Thrown if parameters are invalid</exception>
-    public Task<List<UsageRecord>> GetUsageAsync(DateTime startDate, DateTime endDate, CancellationToken cancellationToken = default)
-        => _innerService.GetUsageAsync(startDate, endDate, cancellationToken);
+    public async Task<List<UsageRecord>> GetUsageAsync(DateTime startDate, DateTime endDate, CancellationToken cancellationToken = default)
+    {
+        await using var lease = OpenLease();
+        return await lease.Inner.GetUsageAsync(startDate, endDate, cancellationToken);
+    }
 
     /// <summary>
     /// Starts the background flusher task that processes buffered records
@@ -174,26 +219,24 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
 
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (true)
             {
                 // Wait for batch size to be reached
                 var batch = await ReadBatchAsync(cancellationToken);
 
-                if (batch.Count > 0)
+                // An empty batch means cancellation was requested or the channel is completed and empty.
+                // Records left in the channel after cancellation are written by DisposeAsync.
+                if (batch.Count == 0)
                 {
-                    await FlushBatchAsync(batch);
+                    break;
                 }
+
+                await FlushBatchAsync(batch);
             }
         }
         catch (OperationCanceledException)
         {
             _logger.LogDebug("Background flusher shutting down gracefully");
-            // Graceful shutdown - flush any remaining records
-            var remainingBatch = await ReadBatchAsync(cancellationToken);
-            if (remainingBatch.Count > 0)
-            {
-                await FlushBatchAsync(remainingBatch);
-            }
         }
         catch (Exception ex)
         {
@@ -232,14 +275,11 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
 
                     var completedTask = await Task.WhenAny(timeoutTask, waitTask);
 
-                    if (completedTask == waitTask && await waitTask)
+                    // WaitToReadAsync yields false once the writer is completed and the channel is empty;
+                    // stop here instead of spinning on a channel that will never produce data again.
+                    if (completedTask == waitTask && !await waitTask)
                     {
-                        // Channel has data available, try reading again
-                        if (_channel.Reader.TryRead(out record))
-                        {
-                            batch.Add(record);
-                            readCount++;
-                        }
+                        break;
                     }
                 }
             }
@@ -262,10 +302,13 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
             return;
         }
 
+        // One scope per flush; the lease also supplies the inner service used by the per-record fallback
+        await using var lease = OpenLease();
+
         try
         {
             _logger.LogDebug("Flushing {Count} buffered usage records to repository", batch.Count);
-            await _repository.WriteBatchAsync(batch);
+            await lease.Repository.WriteBatchAsync(batch);
             _logger.LogTrace("Successfully flushed {Count} usage records", batch.Count);
         }
         catch (Exception ex)
@@ -277,7 +320,7 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
             {
                 try
                 {
-                    await _innerService.RecordUsageAsync(record);
+                    await lease.Inner.RecordUsageAsync(record);
                 }
                 catch (Exception innerEx)
                 {
@@ -288,30 +331,107 @@ public sealed class BufferedUsageTrackingService : IUsageTrackingService, IAsync
     }
 
     /// <summary>
-    /// Disposes the service and flushes any remaining buffered records
+    /// Stops accepting records, waits for the flusher to stop, and writes every record still buffered
     /// </summary>
+    /// <remarks>
+    /// Records buffered before this call are written before the returned task completes. Records submitted
+    /// after it starts are written immediately through the inner service.
+    /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        if (_flushTask != null)
-        {
-            try
-            {
-                _shutdownTokenSource.Cancel();
+        // Complete the writer first so no new records can be buffered while the flusher stops
+        _channel.Writer.TryComplete();
+        _shutdownTokenSource.Cancel();
 
-                // Wait for flusher to complete
-                if (_flushTask.IsCompleted == false)
-                {
-                    await _flushTask;
-                }
-            }
-            catch (OperationCanceledException)
+        try
+        {
+            if (_flushTask != null)
             {
-                // Expected during shutdown
+                await _flushTask;
             }
-            finally
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected during shutdown
+        }
+        finally
+        {
+            // The flusher has stopped, so this is the only reader left. The loop is not cancelled,
+            // so nothing that is still buffered is dropped.
+            // The token source is left undisposed: RecordUsageAsync still reads its Token after shutdown.
+            await DrainChannelAsync();
+        }
+    }
+
+    /// <summary>
+    /// Reads every record left in the channel and flushes them in batches of at most MaxBatchSize
+    /// </summary>
+    private async Task DrainChannelAsync()
+    {
+        var batch = new List<UsageRecord>(_options.MaxBatchSize);
+
+        // WaitToReadAsync yields false only once the writer is completed and the channel is empty
+        while (await _channel.Reader.WaitToReadAsync())
+        {
+            while (batch.Count < _options.MaxBatchSize && _channel.Reader.TryRead(out var record))
             {
-                _shutdownTokenSource.Dispose();
-                _channel.Writer.Complete();
+                batch.Add(record);
+            }
+
+            if (batch.Count == _options.MaxBatchSize)
+            {
+                await FlushBatchAsync(batch);
+                batch = new List<UsageRecord>(_options.MaxBatchSize);
+            }
+        }
+
+        await FlushBatchAsync(batch);
+    }
+
+    /// <summary>
+    /// Opens the repository and inner service for one unit of work. In scope mode both are resolved
+    /// from a new scope that the caller must dispose; otherwise the instances passed to the constructor are used.
+    /// </summary>
+    private ServiceLease OpenLease()
+    {
+        if (_scopeFactory == null)
+        {
+            return new ServiceLease(_repository!, _innerService!, null);
+        }
+
+        var scope = _scopeFactory.CreateAsyncScope();
+        var provider = scope.ServiceProvider;
+
+        // Resolve the concrete service: the IUsageTrackingService registration is this decorator itself
+        return new ServiceLease(
+            provider.GetRequiredService<IUsageRepository>(),
+            provider.GetRequiredService<UsageTrackingService>(),
+            scope);
+    }
+
+    /// <summary>
+    /// The repository and inner service for one unit of work, plus the DI scope they came from (if any)
+    /// </summary>
+    private sealed class ServiceLease : IAsyncDisposable
+    {
+        private readonly AsyncServiceScope? _scope;
+
+        public ServiceLease(IUsageRepository repository, IUsageTrackingService inner, AsyncServiceScope? scope)
+        {
+            Repository = repository;
+            Inner = inner;
+            _scope = scope;
+        }
+
+        public IUsageRepository Repository { get; }
+
+        public IUsageTrackingService Inner { get; }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_scope is { } scope)
+            {
+                await scope.DisposeAsync();
             }
         }
     }
