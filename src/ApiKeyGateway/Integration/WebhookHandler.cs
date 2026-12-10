@@ -6,6 +6,8 @@
 // are delivered to configured endpoints. This enables real-time integrations.
 // =============================================================================
 
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using System.Threading;
@@ -19,36 +21,58 @@ namespace ApiKeyGateway.Integration;
 /// <summary>
 /// Production webhook handler with retry logic and HMAC signing.
 /// Uses exponential backoff for retries to avoid overwhelming target services.
+/// Registered as a singleton so subscriptions outlive the request that created them.
 /// </summary>
 public sealed class WebhookHandler : IWebhookHandler
 {
     private readonly ILogger<WebhookHandler> _logger;
-    private readonly List<WebhookSubscription> _subscriptions = new();
+    private readonly ConcurrentDictionary<string, WebhookSubscription> _subscriptions = new();
     private readonly GatewayConfiguration _gatewayConfig;
+    private readonly Func<HttpClient> _createWebhookClient;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WebhookHandler"/> class.
     /// </summary>
     /// <param name="logger">The logger.</param>
     /// <param name="gatewayConfig">The gateway configuration providing retry settings.</param>
-    public WebhookHandler(ILogger<WebhookHandler> logger, GatewayConfiguration gatewayConfig)
+    /// <param name="webhookClientFactory">
+    /// Optional factory creating the client for each delivery; defaults to <see cref="HttpClientFactory.CreateWebhookClient"/>.
+    /// Each client is disposed after its delivery completes.
+    /// </param>
+    public WebhookHandler(
+        ILogger<WebhookHandler> logger,
+        GatewayConfiguration gatewayConfig,
+        Func<HttpClient>? webhookClientFactory = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _gatewayConfig = gatewayConfig ?? throw new ArgumentNullException(nameof(gatewayConfig));
+        _createWebhookClient = webhookClientFactory ?? HttpClientFactory.CreateWebhookClient;
     }
 
     /// <summary>
     /// Registers a webhook subscription for the given event types.
     /// </summary>
-    /// <param name="url">The endpoint to deliver webhooks to.</param>
+    /// <param name="url">The endpoint to deliver webhooks to. Must be an absolute https URL.</param>
     /// <param name="eventTypes">Names of the event types to subscribe to.</param>
     /// <param name="secret">Optional secret used to sign payloads with HMAC-SHA256.</param>
     /// <returns>The ID of the new subscription.</returns>
+    /// <exception cref="ValidationException">Thrown when <paramref name="url"/> is not an absolute https URL.</exception>
     public Task<string> RegisterWebhookAsync(string url, string[] eventTypes, string? secret = null)
     {
         if (string.IsNullOrWhiteSpace(url))
         {
             throw new ArgumentException("URL cannot be empty", nameof(url));
+        }
+
+        // Validate URL is HTTPS for security (same rules as WebhookManager)
+        if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ValidationException("Webhook URLs must use HTTPS", nameof(url), url);
+        }
+
+        if (!Uri.TryCreate(url, UriKind.Absolute, out _))
+        {
+            throw new ValidationException("Invalid webhook URL format", nameof(url), url);
         }
 
         if (eventTypes == null || eventTypes.Length == 0)
@@ -66,7 +90,7 @@ public sealed class WebhookHandler : IWebhookHandler
             IsActive = true
         };
 
-        _subscriptions.Add(subscription);
+        _subscriptions[subscription.Id] = subscription;
         _logger.LogInformation(
             "Webhook registered: {Id} for events {Events} at {Url}",
             subscription.Id,
@@ -91,7 +115,7 @@ public sealed class WebhookHandler : IWebhookHandler
         var eventTypeName = typeof(T).Name;
 
         // Find all subscriptions interested in this event
-        var targetSubscriptions = _subscriptions
+        var targetSubscriptions = _subscriptions.Values
             .Where(s => s.IsActive && s.EventTypes.Contains(eventTypeName))
             .ToList();
 
@@ -103,10 +127,27 @@ public sealed class WebhookHandler : IWebhookHandler
 
         var payload = JsonSerializationHelper.SerializeCompact(@event);
         var tasks = targetSubscriptions
-            .Select(s => DeliverToEndpointAsync(s, payload, @event.EventId))
+            .Select(s => DeliverToEndpointSafelyAsync(s, payload, @event.EventId))
             .ToList();
 
         await Task.WhenAll(tasks);
+    }
+
+    /// <summary>
+    /// Delivers to one endpoint and logs (rather than rethrows) any unexpected failure,
+    /// so one bad endpoint cannot fault the delivery to the others.
+    /// </summary>
+    private async Task DeliverToEndpointSafelyAsync(WebhookSubscription subscription, string payload, Guid eventId)
+    {
+        try
+        {
+            await DeliverToEndpointAsync(subscription, payload, eventId);
+        }
+        catch (Exception ex)
+        {
+            RecordDelivery(subscription, succeeded: false);
+            _logger.LogError(ex, "Unexpected error delivering webhook {SubscriptionId}", subscription.Id);
+        }
     }
 
     private async Task DeliverToEndpointAsync(WebhookSubscription subscription, string payload, Guid eventId)
@@ -121,9 +162,10 @@ public sealed class WebhookHandler : IWebhookHandler
             throw new InvalidOperationException("Webhook subscription has no URL");
         }
 
-        using var client = HttpClientFactory.CreateWebhookClient();
+        using var client = _createWebhookClient();
 
-        // Build retry policy using configurable settings from GatewayConfiguration
+        // Build retry policy using configurable settings from GatewayConfiguration.
+        // Status-based failures are surfaced as HttpRequestException so the policy retries them.
         var retryPolicy = new RetryPolicyBuilder()
             .WithMaxRetries(_gatewayConfig.WebhookMaxRetries)
             .WithInitialDelay(_gatewayConfig.WebhookBaseDelayMs)
@@ -133,6 +175,70 @@ public sealed class WebhookHandler : IWebhookHandler
             .RetryOn<TaskCanceledException>()
             .Build<HttpResponseMessage>();
 
+        var attempt = 0;
+        HttpResponseMessage response;
+
+        try
+        {
+            response = await retryPolicy(async () =>
+            {
+                attempt++;
+
+                // A new request per attempt: HttpRequestMessage cannot be sent twice
+                using var request = BuildRequest(subscription, payload, eventId, attempt);
+                var result = await client.SendAsync(request);
+
+                if (IsRetryableStatus(result.StatusCode))
+                {
+                    result.Dispose();
+                    throw new HttpRequestException(
+                        $"Webhook endpoint responded with retryable status {(int)result.StatusCode}",
+                        null,
+                        result.StatusCode);
+                }
+
+                return result;
+            });
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            RecordDelivery(subscription, succeeded: false);
+            _logger.LogError(
+                ex,
+                "Webhook delivery failed after {Attempts} attempts: {SubscriptionId}",
+                attempt,
+                subscription.Id);
+            return;
+        }
+
+        using (response)
+        {
+            if (response.IsSuccessStatusCode)
+            {
+                RecordDelivery(subscription, succeeded: true);
+                _logger.LogInformation(
+                    "Webhook delivered successfully: {SubscriptionId} to {Url}",
+                    subscription.Id,
+                    subscription.Url);
+            }
+            else
+            {
+                RecordDelivery(subscription, succeeded: false);
+                _logger.LogWarning(
+                    "Webhook delivery failed: {SubscriptionId} - Status {StatusCode} after {Attempts} attempt(s)",
+                    subscription.Id,
+                    response.StatusCode,
+                    attempt);
+            }
+        }
+    }
+
+    private static HttpRequestMessage BuildRequest(
+        WebhookSubscription subscription,
+        string payload,
+        Guid eventId,
+        int attempt)
+    {
         var request = new HttpRequestMessage(HttpMethod.Post, subscription.Url)
         {
             Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
@@ -146,30 +252,33 @@ public sealed class WebhookHandler : IWebhookHandler
         }
 
         request.Headers.Add("X-Event-Id", eventId.ToString());
-        request.Headers.Add("X-Delivery-Attempt", "1");
+        request.Headers.Add("X-Delivery-Attempt", attempt.ToString(CultureInfo.InvariantCulture));
 
-        var response = await retryPolicy(async () => await client.SendAsync(request));
+        return request;
+    }
 
-        if (response.IsSuccessStatusCode)
+    /// <summary>
+    /// 5xx and 429 responses are transient and retried; other 4xx responses are final.
+    /// </summary>
+    private static bool IsRetryableStatus(HttpStatusCode statusCode)
+    {
+        return (int)statusCode >= 500 || statusCode == HttpStatusCode.TooManyRequests;
+    }
+
+    private static void RecordDelivery(WebhookSubscription subscription, bool succeeded)
+    {
+        // Subscriptions are shared across concurrent deliveries; serialise counter updates.
+        lock (subscription)
         {
-            subscription.TotalDeliveries++;
-            subscription.LastDeliveryAt = DateTime.UtcNow;
-            _logger.LogInformation(
-                "Webhook delivered successfully: {SubscriptionId} to {Url}",
-                subscription.Id,
-                subscription.Url);
-        }
-        else
-        {
-            subscription.FailedDeliveries++;
-            _logger.LogWarning(
-                "Webhook delivery failed: {SubscriptionId} - Status {StatusCode}",
-                subscription.Id,
-                response.StatusCode);
-            _logger.LogError(
-                "Webhook delivery failed after {Attempts} attempts: {SubscriptionId}",
-                _gatewayConfig.WebhookMaxRetries + 1,
-                subscription.Id);
+            if (succeeded)
+            {
+                subscription.TotalDeliveries++;
+                subscription.LastDeliveryAt = DateTime.UtcNow;
+            }
+            else
+            {
+                subscription.FailedDeliveries++;
+            }
         }
     }
 

@@ -46,7 +46,7 @@ public static class ServiceRegistrationExtensions
         services.AddEventPublishing(configuration);
 
         // Integration
-        services.AddScoped<IWebhookHandler, WebhookHandler>();
+        services.AddSingleton<IWebhookHandler, WebhookHandler>();
         services.AddScoped<IWebhookManager, WebhookManager>();
         services.AddScoped<IBatchOperationHandler, BatchOperationHandler>();
 
