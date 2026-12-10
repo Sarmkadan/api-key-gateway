@@ -10,7 +10,7 @@ public class ApiKeyHasherTests
     private readonly IApiKeyHasher _hasher = ApiKeyHasherFactory.Create();
 
     [Fact]
-    public void Hash_ProducesDifferentOutputForSameInput_RandomSaltYetVerifySucceeds()
+    public void Hash_ProducesSameOutputForSameInput_DeterministicAndVerifySucceeds()
     {
         // Arrange
         string apiKey = "test-api-key-123!@#";
@@ -20,9 +20,103 @@ public class ApiKeyHasherTests
         string hash2 = _hasher.Hash(apiKey);
 
         // Assert
-        Assert.NotEqual(hash1, hash2); // Different salts
+        Assert.Equal(hash1, hash2);
         Assert.True(_hasher.Verify(apiKey, hash1));
         Assert.True(_hasher.Verify(apiKey, hash2));
+    }
+
+    [Fact]
+    public void Hash_IsStableAcrossInstances()
+    {
+        // Arrange
+        string apiKey = "test-api-key-123!@#";
+        IApiKeyHasher first = ApiKeyHasherFactory.Create();
+        IApiKeyHasher second = ApiKeyHasherFactory.Create();
+
+        // Act
+        string hashFromFirst = first.Hash(apiKey);
+        string hashFromSecond = second.Hash(apiKey);
+
+        // Assert
+        Assert.Equal(hashFromFirst, hashFromSecond);
+        Assert.True(second.Verify(apiKey, hashFromFirst));
+    }
+
+    [Fact]
+    public void Hash_ProducesV2Sha256Digest_ForKnownInput()
+    {
+        // Arrange: base64(SHA-256("abc"))
+        const string expected = "v2$ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+
+        // Act
+        string hash = _hasher.Hash("abc");
+
+        // Assert
+        Assert.Equal(expected, hash);
+        Assert.Equal("v2", _hasher.GetHashVersion(hash));
+    }
+
+    [Fact]
+    public void Verify_ReturnsTrueForHashOfSameKey()
+    {
+        // Arrange
+        string apiKey = "AbCdEfGh0123456789AbCdEfGh012345";
+
+        // Act
+        bool result = _hasher.Verify(apiKey, _hasher.Hash(apiKey));
+
+        // Assert
+        Assert.True(result);
+    }
+
+    [Fact]
+    public void Verify_ReturnsFalseForWrongKeyAgainstV2Hash()
+    {
+        // Arrange
+        string storedHash = _hasher.Hash("correct-key-value");
+
+        // Act
+        bool result = _hasher.Verify("wrong-key-value", storedHash);
+
+        // Assert
+        Assert.False(result);
+    }
+
+    [Fact]
+    public void Verify_ReturnsTrueForSaltedV1Hash()
+    {
+        // Arrange
+        string apiKey = "test-api-key-123!@#";
+        string v1Hash = _hasher.HashWithVersion(apiKey, "v1");
+
+        // Act
+        bool matches = _hasher.Verify(apiKey, v1Hash);
+        bool wrongKeyMatches = _hasher.Verify("wrong-key-456$%^", v1Hash);
+
+        // Assert
+        Assert.True(matches);
+        Assert.False(wrongKeyMatches);
+    }
+
+    [Theory]
+    [InlineData("legacyhashwithoutversion")]
+    [InlineData("v2$")]
+    [InlineData("v2$AAAA")]
+    [InlineData("v2$not base64 !!")]
+    [InlineData("v9$abc")]
+    [InlineData("v1$onlytwoparts")]
+    [InlineData("v1$a$b$c")]
+    [InlineData("v1$!!!$!!!")]
+    public void Verify_ReturnsFalseForMalformedStoredHash(string storedHash)
+    {
+        // Arrange
+        string apiKey = "test-api-key-123!@#";
+
+        // Act
+        bool result = _hasher.Verify(apiKey, storedHash);
+
+        // Assert
+        Assert.False(result);
     }
 
     [Fact]

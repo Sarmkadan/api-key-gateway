@@ -50,27 +50,32 @@ public interface IApiKeyHasher
 }
 
 /// <summary>
-/// Default implementation of <see cref="IApiKeyHasher"/> using SHA-256 with salt
+/// Default implementation of <see cref="IApiKeyHasher"/> using SHA-256: unsalted "v2$" hashes from
+/// <see cref="Hash"/> for lookup, salted "v1$" hashes from <see cref="HashWithVersion"/>
 /// </summary>
 public class ApiKeyHasher : IApiKeyHasher
 {
     private const string DefaultVersion = "v1";
+    private const string DeterministicVersion = "v2";
     private const int SaltLength = 16;
     private const int IterationCount = 100000;
     private const int VersionedHashPartCount = 3;
+    private const int DeterministicHashPartCount = 2;
 
     /// <summary>
-    /// Hashes an API key using SHA-256 with salt
+    /// Hashes an API key into the deterministic "v2$" format used for equality lookup
     /// </summary>
     /// <remarks>
-    /// Uses PBKDF2-like approach with 100,000 iterations for secure key derivation.
-    /// The resulting hash includes a random salt and version prefix for future-proofing.
+    /// Returns "v2$" followed by the base64-encoded SHA-256 digest of the UTF-8 key bytes.
+    /// There is no salt and no key stretching, so the same key always produces the same hash,
+    /// which allows looking up a presented key by its stored hash. This is appropriate only for
+    /// high-entropy random API keys, not for low-entropy secrets such as passwords.
     /// </remarks>
     public string Hash(string apiKey)
     {
         ArgumentException.ThrowIfNullOrEmpty(apiKey, nameof(apiKey));
 
-        return HashWithVersion(apiKey, DefaultVersion);
+        return ComputeDeterministicHash(apiKey);
     }
 
     /// <summary>
@@ -115,7 +120,9 @@ public class ApiKeyHasher : IApiKeyHasher
     /// </summary>
     /// <remarks>
     /// Uses <see cref="CryptographicOperations.FixedTimeEquals"/> to prevent timing attacks.
-    /// Supports both versioned hashes (v1$...) and legacy format without version.
+    /// Supports deterministic "v2${base64}" hashes produced by <see cref="Hash"/> and salted
+    /// "{version}${salt}${hash}" hashes produced by <see cref="HashWithVersion"/>.
+    /// Any other format, including malformed values, returns false.
     /// </remarks>
     public bool Verify(string apiKey, string storedHash)
     {
@@ -124,18 +131,21 @@ public class ApiKeyHasher : IApiKeyHasher
 
         try
         {
-            // Extract salt and hash from stored value
             var parts = storedHash.Split('$');
-            if (parts.Length != VersionedHashPartCount)
+            if (parts.Length == DeterministicHashPartCount && parts[0] == DeterministicVersion)
             {
-                // Legacy format without version - hash directly and compare
-                var hashedInput = Hash(apiKey);
-                return CryptographicOperations.FixedTimeEquals(
-                    Encoding.UTF8.GetBytes(hashedInput),
-                    Encoding.UTF8.GetBytes(storedHash)
-                );
+                // Recompute the unsalted digest and compare it to the stored value
+                var expected = Encoding.UTF8.GetBytes(ComputeDeterministicHash(apiKey));
+                return CryptographicOperations.FixedTimeEquals(expected, Encoding.UTF8.GetBytes(storedHash));
             }
 
+            if (parts.Length != VersionedHashPartCount)
+            {
+                // Unknown or unversioned format: no salt is recoverable, so it cannot match
+                return false;
+            }
+
+            // Extract salt and hash from stored value
             var salt = Convert.FromBase64String(parts[1]);
             var expectedHash = Convert.FromBase64String(parts[2]);
 
@@ -179,6 +189,12 @@ public class ApiKeyHasher : IApiKeyHasher
         int delimiterIndex = hashSpan.IndexOf('$');
 
         return delimiterIndex < 0 ? string.Empty : new string(hashSpan[..delimiterIndex]);
+    }
+
+    private static string ComputeDeterministicHash(string apiKey)
+    {
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(apiKey));
+        return $"{DeterministicVersion}${Convert.ToBase64String(digest)}";
     }
 }
 
