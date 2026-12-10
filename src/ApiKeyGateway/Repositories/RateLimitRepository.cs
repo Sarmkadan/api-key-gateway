@@ -35,7 +35,8 @@ public class RateLimitRepository : IRateLimitRepository
     /// Retrieves a rate limit by API key ID asynchronously.
     /// </summary>
     /// <param name="apiKeyId">The ID of the API key.</param>
-    /// <returns>The <see cref="RateLimit"/> found, or null if not found or an error occurs.</returns>
+    /// <returns>The <see cref="RateLimit"/> found, or null if not found.</returns>
+    /// <exception cref="DataAccessException">Thrown when the query or connection fails.</exception>
     public async Task<RateLimit?> GetByApiKeyIdAsync(string apiKeyId)
     {
         if (string.IsNullOrWhiteSpace(apiKeyId))
@@ -56,18 +57,19 @@ public class RateLimitRepository : IRateLimitRepository
 
             if (await reader.ReadAsync())
             {
-                var rateLimit = MapFromReader(reader);
-                await _connection.CloseAsync();
-                return rateLimit;
+                return MapFromReader(reader);
             }
 
-            await _connection.CloseAsync();
             return null;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to retrieve rate limit for API key {ApiKeyId}", apiKeyId);
-            return null;
+            throw new DataAccessException("Failed to retrieve rate limit", "SELECT", "RateLimit", ex);
+        }
+        finally
+        {
+            await _connection.CloseAsync();
         }
     }
 
@@ -106,7 +108,7 @@ public class RateLimitRepository : IRateLimitRepository
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to create rate limit");
-            throw new DataAccessException("Failed to create rate limit", "CREATE", "RateLimit");
+            throw new DataAccessException("Failed to create rate limit", "CREATE", "RateLimit", ex);
         }
     }
 
@@ -149,7 +151,7 @@ public class RateLimitRepository : IRateLimitRepository
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to update rate limit {Id}", rateLimit.Id);
-            throw new DataAccessException("Failed to update rate limit", "UPDATE", "RateLimit");
+            throw new DataAccessException("Failed to update rate limit", "UPDATE", "RateLimit", ex);
         }
     }
 
@@ -180,7 +182,7 @@ public class RateLimitRepository : IRateLimitRepository
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to delete rate limit {Id}", id);
-            throw new DataAccessException("Failed to delete rate limit", "DELETE", "RateLimit");
+            throw new DataAccessException("Failed to delete rate limit", "DELETE", "RateLimit", ex);
         }
     }
 
@@ -188,12 +190,12 @@ public class RateLimitRepository : IRateLimitRepository
     {
         Id = reader["Id"].ToString() ?? string.Empty,
         ApiKeyId = reader["ApiKeyId"].ToString() ?? string.Empty,
-        RequestsPerUnit = (int?)reader["RequestsPerUnit"] ?? 1000,
+        RequestsPerUnit = reader["RequestsPerUnit"] as int? ?? 1000,
         Unit = (Domain.Enums.RateLimitUnit)(reader["Unit"] as int? ?? 3),
         IsEnabled = (reader["IsEnabled"] as bool?) ?? true,
         CreatedAt = reader["CreatedAt"] as DateTime? ?? DateTime.UtcNow,
         LastResetAt = reader["LastResetAt"] as DateTime?,
-        CurrentRequestCount = (int?)reader["CurrentRequestCount"] ?? 0
+        CurrentRequestCount = reader["CurrentRequestCount"] as int? ?? 0
     };
 
     private void AddParameters(DbCommand cmd, RateLimit rateLimit)
