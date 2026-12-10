@@ -34,7 +34,7 @@ Validates the user-supplied name for an API key. The name must be a non-empty st
 
 ### `public static ValidationResult ValidateQuotaLimit(int limit)`
 
-Validates the quota limit assigned to an API key. The limit must be a non-negative integer not exceeding the gateway's configured maximum (default 10 000).
+Validates the quota limit assigned to an API key. The limit must be either the <see cref="Domain.Models.QuotaLimit.Unlimited"/> sentinel (-1) for unlimited usage, or a positive integer not exceeding <see cref="Domain.Models.QuotaLimit.MaxValue"/> (1 billion). Zero and negative values other than -1 are invalid.
 
 - **Parameters**
   - `limit` – The quota limit to validate.
@@ -74,6 +74,8 @@ Gets the collection of error messages accumulated during the last validation ope
 ## Usage
 
 ```csharp
+using ApiKeyGateway.Domain.Models;
+
 // Example 1: Validate a new API key
 var key = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_";
 var result = ApiKeyValidator.ValidateKeyFormat(key);
@@ -83,7 +85,7 @@ if (!result.IsValid)
 }
 
 // Example 2: Validate quota and collect all errors
-var quotaResult = ApiKeyValidator.ValidateQuotaLimit(-5);
+var quotaResult = ApiKeyValidator.ValidateQuotaLimit(QuotaLimit.Unlimited);
 if (!quotaResult.IsValid)
 {
     Console.WriteLine("Quota errors:");
@@ -99,4 +101,4 @@ if (!quotaResult.IsValid)
 - All validation methods are stateless and thread-safe; `IsValid`, `Message`, and `Errors` reflect the outcome of the most recent call.
 - Repeated calls to the same or different methods overwrite the previous `IsValid`, `Message`, and `Errors` values.
 - `ValidateKeyFormat` and `ValidateKeyName` throw only on `null` input; empty or malformed strings return `ValidationResult.Failure` without throwing.
-- `ValidateQuotaLimit` accepts any `int`; negative values are rejected with a message.
+- `ValidateQuotaLimit` accepts the <see cref="Domain.Models.QuotaLimit.Unlimited"/> sentinel (-1) for unlimited usage; zero, other negatives, and values above <see cref="Domain.Models.QuotaLimit.MaxValue"/> are rejected.

@@ -101,7 +101,7 @@ Throws an exception if the supplied API key does not meet format requirements; o
 
 **Exceptions**  
 - `ArgumentNullException` if `key` is `null`.  
-- `InvalidOperationException` (or a domain‑specific exception) containing the concatenated validation error messages if the key format is invalid.
+- `ArgumentException` containing the concatenated validation error messages if the key format is invalid.
 
 ### EnsureValidKeyName
 
@@ -116,12 +116,13 @@ Throws an exception if the supplied key name is invalid; otherwise does nothing.
 
 **Exceptions**  
 - `ArgumentNullException` if `name` is `null`.  
-- `InvalidOperationException` (or a domain‑specific exception) with the validation error messages if the name fails validation.
+- `ArgumentException` with the validation error messages if the name fails validation.
 
 ### EnsureValidQuotaLimit
 
 **Purpose**  
-Throws an exception if the supplied quota limit is not acceptable; otherwise does nothing.
+Throws an exception if the supplied quota limit is not acceptable; otherwise does nothing.  
+The <see cref="Domain.Models.QuotaLimit.Unlimited"/> sentinel (-1) is accepted; zero, other negatives, and values above <see cref="Domain.Models.QuotaLimit.MaxValue"/> are rejected.
 
 **Parameters**  
 - `limit` (int): The quota limit to validate.
@@ -130,12 +131,13 @@ Throws an exception if the supplied quota limit is not acceptable; otherwise doe
 `void`.
 
 **Exceptions**  
-- `InvalidOperationException` (or a domain‑specific exception) with the validation error messages if the limit is out of range.
+- `ArgumentOutOfRangeException` when the limit is out of range (zero, a negative other than -1, or above the maximum).
 
 ## Usage
 
 ```csharp
 using ApiKeyGateway.Validation;
+using ApiKeyGateway.Domain.Models;
 
 // Example 1: Checking a key and reacting to validation failures
 string candidateKey = "abcd-1234";
@@ -154,11 +156,12 @@ else
 try
 {
     ApiKeyValidatorValidation.EnsureValidKeyName(myKeyName);
-    ApiKeyValidatorValidation.EnsureValidQuotaLimit(requestedLimit);
+    // Use QuotaLimit.Unlimited (-1) for unlimited quota, or a positive value
+    ApiKeyValidatorValidation.EnsureValidQuotaLimit(QuotaLimit.Unlimited);
     // Proceed to create or update the API key
     CreateApiKey(myKeyName, requestedLimit);
 }
-catch (InvalidOperationException ex)
+catch (ArgumentOutOfRangeException ex)
 {
     // The exception message contains all validation problems
     Console.WriteLine($"Validation failed: {ex.Message}");
