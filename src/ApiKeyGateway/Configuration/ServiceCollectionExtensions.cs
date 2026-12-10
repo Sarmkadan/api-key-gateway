@@ -278,4 +278,11 @@ public sealed class GatewayConfiguration
         "/swagger",
         "/openapi"
     };
+
+    /// <summary>
+    /// Proxy IP addresses or CIDR ranges (for example <c>10.0.0.1</c>, <c>10.0.0.0/8</c>, <c>2001:db8::/32</c>)
+    /// whose <c>X-Forwarded-For</c> header is trusted. Requests from any other peer ignore the header.
+    /// Blank and unparsable entries are ignored. The default empty list trusts no proxy.
+    /// </summary>
+    public List<string> TrustedProxies { get; set; } = new();
 }

@@ -8,6 +8,8 @@ using ApiKeyGateway.Diagnostics;
 using ApiKeyGateway.Domain.Exceptions;
 using ApiKeyGateway.Middleware;
 using ApiKeyGateway.Services;
+using ApiKeyGateway.Utilities;
+using System.Net;
 
 namespace ApiKeyGateway.Middleware;
 
@@ -22,6 +24,7 @@ public class ApiKeyAuthenticationMiddleware
     private readonly ILogger<ApiKeyAuthenticationMiddleware> _logger;
     private readonly bool _failOpenOnKeyStoreUnavailable;
     private readonly PathString[] _anonymousPathPrefixes;
+    private readonly IReadOnlyList<IPNetwork> _trustedProxies;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ApiKeyAuthenticationMiddleware"/> class.
@@ -42,6 +45,7 @@ public class ApiKeyAuthenticationMiddleware
             .Where(prefix => !string.IsNullOrWhiteSpace(prefix))
             .Select(prefix => new PathString(prefix))
             .ToArray();
+        _trustedProxies = ClientIpResolver.ParseTrustedProxies(gatewayConfig?.TrustedProxies);
     }
 
     /// <summary>
@@ -266,15 +270,8 @@ public class ApiKeyAuthenticationMiddleware
     /// <summary>
     /// Extracts the client IP address from the request
     /// </summary>
-    private static string ExtractClientIp(HttpContext context)
-    {
-        if (context.Request.Headers.TryGetValue("X-Forwarded-For", out var forwardedFor))
-        {
-            return forwardedFor.ToString().Split(',')[0].Trim();
-        }
-
-        return context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-    }
+    private string ExtractClientIp(HttpContext context) =>
+        ClientIpResolver.Resolve(context.Request, _trustedProxies);
 
     /// <summary>
     /// Records usage metrics for analytics

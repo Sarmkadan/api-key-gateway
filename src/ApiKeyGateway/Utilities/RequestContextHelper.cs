@@ -80,27 +80,8 @@ public static class RequestContextHelper
     /// </summary>
     public static string GetClientIpAddress(HttpRequest request)
     {
-        // Check for X-Forwarded-For header (behind proxy/load balancer)
-        if (request.Headers.TryGetValue("X-Forwarded-For", out var forwardedFor))
-        {
-            var ip = forwardedFor.ToString().Split(',').First().Trim();
-            if (!string.IsNullOrEmpty(ip))
-            {
-                return ip;
-            }
-        }
-
-        // Check X-Real-IP header
-        if (request.Headers.TryGetValue("X-Real-IP", out var realIp))
-        {
-            if (!string.IsNullOrEmpty(realIp.ToString()))
-            {
-                return realIp.ToString();
-            }
-        }
-
-        // Fall back to connection remote address
-        return request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        // No trusted proxies are known here, so forwarding headers are ignored and the peer address is used.
+        return ClientIpResolver.Resolve(request, Array.Empty<System.Net.IPNetwork>());
     }
 
     /// <summary>
