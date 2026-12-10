@@ -264,4 +264,18 @@ public sealed class GatewayConfiguration
     /// so clients know to retry once the store recovers (fail-closed).
     /// </summary>
     public bool FailOpenOnKeyStoreUnavailable { get; set; } = false;
+
+    /// <summary>
+    /// Request path prefixes served without an API key. Matched per path segment and
+    /// case-insensitively: <c>/health</c> matches <c>/health</c> and <c>/health/checks</c>
+    /// but not <c>/healthy-secret</c>. Null or whitespace entries are ignored. An empty
+    /// list requires a key on every path.
+    /// </summary>
+    public List<string> AnonymousPathPrefixes { get; set; } = new()
+    {
+        "/health",
+        "/docs",
+        "/swagger",
+        "/openapi"
+    };
 }

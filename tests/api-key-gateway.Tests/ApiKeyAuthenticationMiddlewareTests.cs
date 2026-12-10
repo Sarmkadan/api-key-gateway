@@ -32,8 +32,8 @@ public class ApiKeyAuthenticationMiddlewareTests
 
     private RequestDelegate TrackingNext() => _ => { _nextCalled = true; return Task.CompletedTask; };
 
-    private Task RunAsync(HttpContext context, RequestDelegate? next = null) =>
-        new ApiKeyAuthenticationMiddleware(next ?? TrackingNext(), NullLogger<ApiKeyAuthenticationMiddleware>.Instance)
+    private Task RunAsync(HttpContext context, RequestDelegate? next = null, ApiKeyGateway.Configuration.GatewayConfiguration? config = null) =>
+        new ApiKeyAuthenticationMiddleware(next ?? TrackingNext(), NullLogger<ApiKeyAuthenticationMiddleware>.Instance, config)
             .InvokeAsync(context, _authMock.Object, _usageMock.Object, _rateLimitMock.Object, _quotaMock.Object, _alertMock.Object);
 
     private static HttpContext CreateContext(string? apiKeyHeader = null, string? authorization = null)
@@ -69,10 +69,32 @@ public class ApiKeyAuthenticationMiddlewareTests
     [Theory]
     [InlineData(null)]
     [InlineData("   ")]
-    public async Task InvokeAsync_CallsNextWithoutAuthentication_WhenNoUsableKeyIsSupplied(string? headerValue)
+    public async Task InvokeAsync_Returns401_WhenNoUsableKeyIsSupplied(string? headerValue)
     {
         // Arrange
         var context = CreateContext(apiKeyHeader: headerValue);
+        context.Request.Path = "/api/apikeys";
+
+        // Act
+        await RunAsync(context);
+
+        // Assert
+        _nextCalled.Should().BeFalse();
+        context.Response.StatusCode.Should().Be(StatusCodes.Status401Unauthorized);
+        _authMock.Verify(a => a.AuthenticateAsync(It.IsAny<string>(), It.IsAny<string?>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("/health")]
+    [InlineData("/health/checks")]
+    [InlineData("/docs/index.html")]
+    [InlineData("/swagger/v1/swagger.json")]
+    [InlineData("/openapi/v1.json")]
+    public async Task InvokeAsync_CallsNextWithoutKey_WhenPathIsDefaultAnonymous(string path)
+    {
+        // Arrange
+        var context = CreateContext();
+        context.Request.Path = path;
 
         // Act
         await RunAsync(context);
@@ -81,6 +103,55 @@ public class ApiKeyAuthenticationMiddlewareTests
         _nextCalled.Should().BeTrue();
         context.Response.StatusCode.Should().Be(StatusCodes.Status200OK);
         _authMock.Verify(a => a.AuthenticateAsync(It.IsAny<string>(), It.IsAny<string?>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("/healthy-secret")]
+    [InlineData("/api/apikeys")]
+    public async Task InvokeAsync_Returns401WithoutKey_WhenPathOnlyOverlapsPrefixTextually(string path)
+    {
+        // Arrange
+        var context = CreateContext();
+        context.Request.Path = path;
+
+        // Act
+        await RunAsync(context);
+
+        // Assert
+        _nextCalled.Should().BeFalse();
+        context.Response.StatusCode.Should().Be(StatusCodes.Status401Unauthorized);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_CallsNextWithoutKey_WhenPathMatchesCustomConfiguredPrefix()
+    {
+        // Arrange
+        var config = new ApiKeyGateway.Configuration.GatewayConfiguration { AnonymousPathPrefixes = new List<string> { "/public" } };
+        var context = CreateContext();
+        context.Request.Path = "/public/status";
+
+        // Act
+        await RunAsync(context, config: config);
+
+        // Assert
+        _nextCalled.Should().BeTrue();
+        context.Response.StatusCode.Should().Be(StatusCodes.Status200OK);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_Returns401WithoutKey_WhenCustomConfigurationReplacesDefaults()
+    {
+        // Arrange
+        var config = new ApiKeyGateway.Configuration.GatewayConfiguration { AnonymousPathPrefixes = new List<string> { "/public" } };
+        var context = CreateContext();
+        context.Request.Path = "/health";
+
+        // Act
+        await RunAsync(context, config: config);
+
+        // Assert
+        _nextCalled.Should().BeFalse();
+        context.Response.StatusCode.Should().Be(StatusCodes.Status401Unauthorized);
     }
 
     [Fact]

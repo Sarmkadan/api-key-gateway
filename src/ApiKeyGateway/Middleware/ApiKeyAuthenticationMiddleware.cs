@@ -21,6 +21,7 @@ public class ApiKeyAuthenticationMiddleware
     private readonly RequestDelegate _next;
     private readonly ILogger<ApiKeyAuthenticationMiddleware> _logger;
     private readonly bool _failOpenOnKeyStoreUnavailable;
+    private readonly PathString[] _anonymousPathPrefixes;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ApiKeyAuthenticationMiddleware"/> class.
@@ -36,6 +37,11 @@ public class ApiKeyAuthenticationMiddleware
         _next = next ?? throw new ArgumentNullException(nameof(next));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _failOpenOnKeyStoreUnavailable = gatewayConfig?.FailOpenOnKeyStoreUnavailable ?? false;
+        _anonymousPathPrefixes = (gatewayConfig ?? new Configuration.GatewayConfiguration())
+            .AnonymousPathPrefixes
+            .Where(prefix => !string.IsNullOrWhiteSpace(prefix))
+            .Select(prefix => new PathString(prefix))
+            .ToArray();
     }
 
     /// <summary>
@@ -158,6 +164,13 @@ public class ApiKeyAuthenticationMiddleware
                     }
                 }
             }
+            else if (!IsAnonymousPath(context.Request.Path))
+            {
+                GatewayMetrics.RecordUnauthorized(Domain.Models.AuthenticationFailureReason.MissingApiKey.ToString());
+                var missingKeyProblem = GatewayProblemDetailsFactory.CreateMissingKeyProblem(context);
+                await context.WriteProblemAsync(missingKeyProblem);
+                return;
+            }
 
             await _next(context);
 
@@ -189,6 +202,22 @@ public class ApiKeyAuthenticationMiddleware
             var problemDetails = GatewayProblemDetailsFactory.CreateInternalServerErrorProblem(context);
             await context.WriteProblemAsync(problemDetails);
         }
+    }
+
+    /// <summary>
+    /// Determines whether a request path may be served without an API key.
+    /// </summary>
+    private bool IsAnonymousPath(PathString path)
+    {
+        foreach (var prefix in _anonymousPathPrefixes)
+        {
+            if (path.StartsWithSegments(prefix))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
