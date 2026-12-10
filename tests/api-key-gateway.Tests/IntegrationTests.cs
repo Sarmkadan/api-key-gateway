@@ -131,6 +131,9 @@ public class IntegrationTests
         _rateLimitRepositoryMock
             .Setup(r => r.UpdateAsync(It.IsAny<RateLimit>()))
             .Returns(Task.CompletedTask);
+        _rateLimitRepositoryMock
+            .Setup(r => r.IncrementRequestCountAsync(It.IsAny<string>()))
+            .ReturnsAsync(() => ++rateLimit.CurrentRequestCount);
 
         var loggerMock = new Mock<ILogger<RateLimitingService>>();
         var rateLimitService = new RateLimitingService(_rateLimitRepositoryMock.Object, loggerMock.Object);

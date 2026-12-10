@@ -253,14 +253,44 @@ public class RateLimitingServiceTests
             .Setup(r => r.GetByApiKeyIdAsync("key-001"))
             .ReturnsAsync(rateLimit);
         _repositoryMock
-            .Setup(r => r.UpdateAsync(It.IsAny<RateLimit>()))
-            .Returns(Task.CompletedTask);
+            .Setup(r => r.IncrementRequestCountAsync(It.IsAny<string>()))
+            .ReturnsAsync(6);
 
         await _sut.RecordRequestAsync("key-001");
 
         rateLimit.CurrentRequestCount.Should().Be(6);
-        _repositoryMock.Verify(r => r.UpdateAsync(rateLimit), Times.Once);
+        _repositoryMock.Verify(r => r.IncrementRequestCountAsync(It.IsAny<string>()), Times.Once);
+        _repositoryMock.Verify(r => r.UpdateAsync(It.IsAny<RateLimit>()), Times.Never);
         _loggerMock.Object.LogInformation("RecordRequestAsync_ValidKey_IncrementsCountAndPersists finished");
+    }
+
+    /// <summary>
+    /// Verifies that 200 parallel <see cref="RateLimitingService.RecordRequestAsync"/> calls for one key
+    /// against an in-memory store with an atomic increment leave exactly 200 requests recorded.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test operation.</returns>
+    [Fact]
+    public async Task RecordRequestAsync_ParallelCallsForOneKey_StoresExactCount()
+    {
+        _loggerMock.Object.LogInformation("RecordRequestAsync_ParallelCallsForOneKey_StoresExactCount called");
+        var repository = new InMemoryRateLimitRepository();
+        await repository.CreateAsync(new RateLimit
+        {
+            Id = "rl-parallel",
+            ApiKeyId = "key-parallel",
+            RequestsPerUnit = 1000,
+            Unit = RateLimitUnit.Hour,
+            LastResetAt = DateTime.UtcNow
+        });
+        var sut = new RateLimitingService(repository, _loggerMock.Object);
+
+        var tasks = Enumerable.Range(0, 200).Select(_ => sut.RecordRequestAsync("key-parallel"));
+        await Task.WhenAll(tasks);
+
+        var stored = await repository.GetByApiKeyIdAsync("key-parallel");
+        stored.Should().NotBeNull();
+        stored!.CurrentRequestCount.Should().Be(200);
+        _loggerMock.Object.LogInformation("RecordRequestAsync_ParallelCallsForOneKey_StoresExactCount finished");
     }
 
     // -------------------------------------------------------------------------
@@ -514,5 +544,74 @@ public class RateLimitingServiceTests
         results.Should().HaveCount(50);
         results.Should().OnlyContain(r => r, "all requests should pass when well below limit");
         _loggerMock.Object.LogInformation("CheckLimitAsync_ConcurrentCallsBelowLimit_AllReturnTrue finished");
+    }
+
+    /// <summary>
+    /// In-memory <see cref="IRateLimitRepository"/> whose increment is atomic, mirroring the single-statement SQL update.
+    /// Reads yield once to simulate I/O, so a read-modify-write caller can interleave with other callers.
+    /// </summary>
+    private sealed class InMemoryRateLimitRepository : IRateLimitRepository
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<string, RateLimit> _rows = new();
+
+        public async Task<RateLimit?> GetByApiKeyIdAsync(string apiKeyId)
+        {
+            await Task.Yield();
+            lock (_gate)
+            {
+                var row = _rows.Values.FirstOrDefault(r => r.ApiKeyId == apiKeyId);
+                return row == null ? null : Copy(row);
+            }
+        }
+
+        public Task<RateLimit> CreateAsync(RateLimit rateLimit)
+        {
+            lock (_gate)
+            {
+                _rows[rateLimit.Id] = Copy(rateLimit);
+            }
+            return Task.FromResult(rateLimit);
+        }
+
+        public Task UpdateAsync(RateLimit rateLimit)
+        {
+            lock (_gate)
+            {
+                _rows[rateLimit.Id] = Copy(rateLimit);
+            }
+            return Task.CompletedTask;
+        }
+
+        public Task<int> IncrementRequestCountAsync(string rateLimitId)
+        {
+            lock (_gate)
+            {
+                var row = _rows[rateLimitId];
+                row.CurrentRequestCount++;
+                return Task.FromResult(row.CurrentRequestCount);
+            }
+        }
+
+        public Task DeleteAsync(string id)
+        {
+            lock (_gate)
+            {
+                _rows.Remove(id);
+            }
+            return Task.CompletedTask;
+        }
+
+        private static RateLimit Copy(RateLimit source) => new()
+        {
+            Id = source.Id,
+            ApiKeyId = source.ApiKeyId,
+            RequestsPerUnit = source.RequestsPerUnit,
+            Unit = source.Unit,
+            IsEnabled = source.IsEnabled,
+            CreatedAt = source.CreatedAt,
+            LastResetAt = source.LastResetAt,
+            CurrentRequestCount = source.CurrentRequestCount
+        };
     }
 }

@@ -156,6 +156,47 @@ public class RateLimitRepository : IRateLimitRepository
     }
 
     /// <summary>
+    /// Atomically increments the request count of a rate limit using a single UPDATE statement,
+    /// so concurrent increments are never lost.
+    /// </summary>
+    /// <param name="rateLimitId">The ID of the rate limit to increment.</param>
+    /// <returns>The request count after the increment.</returns>
+    /// <exception cref="DataAccessException">Thrown when the update fails or no rate limit has the given ID.</exception>
+    public async Task<int> IncrementRequestCountAsync(string rateLimitId)
+    {
+        try
+        {
+            const string query = @"
+                UPDATE RateLimits
+                SET CurrentRequestCount = CurrentRequestCount + 1
+                OUTPUT inserted.CurrentRequestCount
+                WHERE Id = @Id";
+
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = query;
+            cmd.Parameters.Add(CreateParameter("@Id", rateLimitId));
+
+            await _connection.OpenAsync();
+            var result = await cmd.ExecuteScalarAsync();
+            if (result is null or DBNull)
+            {
+                throw new InvalidOperationException($"Rate limit {rateLimitId} does not exist.");
+            }
+
+            return Convert.ToInt32(result);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to increment request count for rate limit {Id}", rateLimitId);
+            throw new DataAccessException("Failed to increment rate limit request count", "UPDATE", "RateLimit", ex);
+        }
+        finally
+        {
+            await _connection.CloseAsync();
+        }
+    }
+
+    /// <summary>
     /// Deletes a rate limit configuration asynchronously.
     /// </summary>
     /// <param name="id">The ID of the rate limit to delete.</param>

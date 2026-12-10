@@ -207,8 +207,10 @@ public class RateLimitingService : IRateLimitingService
             }
 
             await CheckAndResetWindowAsync(rateLimit);
-            rateLimit.RecordRequest();
-            await _repository.UpdateAsync(rateLimit);
+            if (rateLimit.IsEnabled && rateLimit.Unit != Domain.Enums.RateLimitUnit.Unlimited)
+            {
+                rateLimit.CurrentRequestCount = await _repository.IncrementRequestCountAsync(rateLimit.Id);
+            }
         }
         catch (DataAccessException ex)
         {
@@ -447,6 +449,15 @@ public interface IRateLimitRepository
     /// </summary>
     /// <param name="rateLimit">The rate limit to update.</param>
     Task UpdateAsync(RateLimit rateLimit);
+
+    /// <summary>
+    /// Atomically increments the request count of a rate limit by one in the store,
+    /// so concurrent increments are never lost.
+    /// </summary>
+    /// <param name="rateLimitId">The ID of the rate limit to increment.</param>
+    /// <returns>The request count after the increment.</returns>
+    /// <exception cref="DataAccessException">Thrown when the store fails or no rate limit has the given ID.</exception>
+    Task<int> IncrementRequestCountAsync(string rateLimitId);
 
     /// <summary>
     /// Deletes a rate limit by its ID.
