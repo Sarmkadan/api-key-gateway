@@ -53,16 +53,22 @@ public class ApiKeyRepository : IApiKeyRepository
         try
         {
             const string query = @"
-                INSERT INTO ApiKeys (Id, ConsumerId, Name, KeyHash, Prefix, Status, CreatedAt, ExpiresAt, Description)
-                VALUES (@Id, @ConsumerId, @Name, @KeyHash, @Prefix, @Status, @CreatedAt, @ExpiresAt, @Description)";
+                INSERT INTO ApiKeys (Id, ConsumerId, Name, KeyHash, Prefix, Status, CreatedAt, ExpiresAt, Description, IpWhitelist, AllowedScopes)
+                VALUES (@Id, @ConsumerId, @Name, @KeyHash, @Prefix, @Status, @CreatedAt, @ExpiresAt, @Description, @IpWhitelist, @AllowedScopes)";
 
             using var cmd = _connection.CreateCommand();
             cmd.CommandText = query;
             AddParameters(cmd, apiKey);
 
             await _connection.OpenAsync();
-            await cmd.ExecuteNonQueryAsync();
-            await _connection.CloseAsync();
+            try
+            {
+                await cmd.ExecuteNonQueryAsync();
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
 
             _memoryStore[apiKey.Id] = apiKey;
             _logger.LogDebug("API key {Id} created successfully", apiKey.Id);
@@ -72,7 +78,7 @@ public class ApiKeyRepository : IApiKeyRepository
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to create API key");
-            throw new DataAccessException("Failed to create API key", "CREATE", "ApiKey");
+            throw new DataAccessException("Failed to create API key", "CREATE", "ApiKey", ex);
         }
     }
 
@@ -103,22 +109,28 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.Parameters.Add(CreateParameter("@Id", id));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
-
-            if (await reader.ReadAsync())
+            try
             {
-                var apiKey = MapFromReader(reader);
-                _memoryStore[id] = apiKey;
-                return apiKey;
-            }
+                using var reader = await cmd.ExecuteReaderAsync();
 
-            await _connection.CloseAsync();
-            return null;
+                if (await reader.ReadAsync())
+                {
+                    var apiKey = MapFromReader(reader);
+                    _memoryStore[id] = apiKey;
+                    return apiKey;
+                }
+
+                return null;
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to retrieve API key {Id}", id);
-            throw new DataAccessException("Failed to retrieve API key", "SELECT", "ApiKey");
+            throw new DataAccessException("Failed to retrieve API key", "SELECT", "ApiKey", ex);
         }
     }
 
@@ -141,20 +153,26 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.Parameters.Add(CreateParameter("@KeyHash", keyHash));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
-
-            if (await reader.ReadAsync())
+            try
             {
-                return MapFromReader(reader);
-            }
+                using var reader = await cmd.ExecuteReaderAsync();
 
-            await _connection.CloseAsync();
-            return null;
+                if (await reader.ReadAsync())
+                {
+                    return MapFromReader(reader);
+                }
+
+                return null;
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to retrieve API key by hash");
-            throw new DataAccessException("Failed to retrieve API key by hash", "SELECT", "ApiKey");
+            throw new DataAccessException("Failed to retrieve API key by hash", "SELECT", "ApiKey", ex);
         }
     }
 
@@ -178,15 +196,21 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.Parameters.Add(CreateParameter("@ConsumerId", consumerId));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
-
-            while (await reader.ReadAsync())
+            try
             {
-                keys.Add(MapFromReader(reader));
-            }
+                using var reader = await cmd.ExecuteReaderAsync();
 
-            await _connection.CloseAsync();
-            return keys;
+                while (await reader.ReadAsync())
+                {
+                    keys.Add(MapFromReader(reader));
+                }
+
+                return keys;
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -226,15 +250,21 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.Parameters.Add(CreateParameter("@Id", apiKey.Id));
 
             await _connection.OpenAsync();
-            await cmd.ExecuteNonQueryAsync();
-            await _connection.CloseAsync();
+            try
+            {
+                await cmd.ExecuteNonQueryAsync();
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
 
             _memoryStore[apiKey.Id] = apiKey;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to update API key {Id}", apiKey.Id);
-            throw new DataAccessException("Failed to update API key", "UPDATE", "ApiKey");
+            throw new DataAccessException("Failed to update API key", "UPDATE", "ApiKey", ex);
         }
     }
 
@@ -257,15 +287,21 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.Parameters.Add(CreateParameter("@Id", id));
 
             await _connection.OpenAsync();
-            await cmd.ExecuteNonQueryAsync();
-            await _connection.CloseAsync();
+            try
+            {
+                await cmd.ExecuteNonQueryAsync();
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
 
             _memoryStore.Remove(id);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to delete API key {Id}", id);
-            throw new DataAccessException("Failed to delete API key", "DELETE", "ApiKey");
+            throw new DataAccessException("Failed to delete API key", "DELETE", "ApiKey", ex);
         }
     }
 
@@ -283,15 +319,21 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.CommandText = query;
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
-
-            while (await reader.ReadAsync())
+            try
             {
-                keys.Add(MapFromReader(reader));
-            }
+                using var reader = await cmd.ExecuteReaderAsync();
 
-            await _connection.CloseAsync();
-            return keys;
+                while (await reader.ReadAsync())
+                {
+                    keys.Add(MapFromReader(reader));
+                }
+
+                return keys;
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -320,15 +362,21 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.Parameters.Add(CreateParameter("@ActiveStatus", (int)Domain.Enums.ApiKeyStatus.Active));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
-
-            while (await reader.ReadAsync())
+            try
             {
-                keys.Add(MapFromReader(reader));
-            }
+                using var reader = await cmd.ExecuteReaderAsync();
 
-            await _connection.CloseAsync();
-            return keys;
+                while (await reader.ReadAsync())
+                {
+                    keys.Add(MapFromReader(reader));
+                }
+
+                return keys;
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -357,15 +405,21 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.Parameters.Add(CreateParameter("@Prefix", prefix));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
-
-            while (await reader.ReadAsync())
+            try
             {
-                keys.Add(MapFromReader(reader));
-            }
+                using var reader = await cmd.ExecuteReaderAsync();
 
-            await _connection.CloseAsync();
-            return keys;
+                while (await reader.ReadAsync())
+                {
+                    keys.Add(MapFromReader(reader));
+                }
+
+                return keys;
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -390,15 +444,21 @@ public class ApiKeyRepository : IApiKeyRepository
             cmd.Parameters.Add(CreateParameter("@RevokedStatus", (int)Domain.Enums.ApiKeyStatus.Revoked));
 
             await _connection.OpenAsync();
-            using var reader = await cmd.ExecuteReaderAsync();
-
-            while (await reader.ReadAsync())
+            try
             {
-                keys.Add(MapFromReader(reader));
-            }
+                using var reader = await cmd.ExecuteReaderAsync();
 
-            await _connection.CloseAsync();
-            return keys;
+                while (await reader.ReadAsync())
+                {
+                    keys.Add(MapFromReader(reader));
+                }
+
+                return keys;
+            }
+            finally
+            {
+                await _connection.CloseAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -417,7 +477,12 @@ public class ApiKeyRepository : IApiKeyRepository
         Status = (Domain.Enums.ApiKeyStatus)(reader["Status"] as int? ?? 1),
         CreatedAt = reader["CreatedAt"] as DateTime? ?? DateTime.UtcNow,
         ExpiresAt = reader["ExpiresAt"] as DateTime?,
-        LastUsedAt = reader["LastUsedAt"] as DateTime?
+        LastUsedAt = reader["LastUsedAt"] as DateTime?,
+        DisabledAt = reader["DisabledAt"] as DateTime?,
+        Description = reader["Description"] as string,
+        RequestCount = reader["RequestCount"] is DBNull ? 0 : Convert.ToInt32(reader["RequestCount"]),
+        IpWhitelist = reader["IpWhitelist"] as string,
+        AllowedScopes = reader["AllowedScopes"] as string
     };
 
     private void AddParameters(DbCommand cmd, ApiKey key)
@@ -431,6 +496,8 @@ public class ApiKeyRepository : IApiKeyRepository
         cmd.Parameters.Add(CreateParameter("@CreatedAt", key.CreatedAt));
         cmd.Parameters.Add(CreateParameter("@ExpiresAt", key.ExpiresAt));
         cmd.Parameters.Add(CreateParameter("@Description", (object?)key.Description ?? DBNull.Value));
+        cmd.Parameters.Add(CreateParameter("@IpWhitelist", (object?)key.IpWhitelist ?? DBNull.Value));
+        cmd.Parameters.Add(CreateParameter("@AllowedScopes", (object?)key.AllowedScopes ?? DBNull.Value));
     }
 
     private DbParameter CreateParameter(string name, object? value)
