@@ -182,10 +182,18 @@ public class UsageQuotaRepository : IUsageQuotaRepository
         QuotaLimit = reader["QuotaLimit"] as long? ?? Convert.ToInt64(reader["QuotaLimit"]),
         IsEnabled = reader["IsEnabled"] as bool? ?? true,
         Period = (Domain.Enums.QuotaPeriod)(reader["Period"] as int? ?? 1),
-        CreatedAt = reader["CreatedAt"] as DateTime? ?? DateTime.UtcNow,
-        PeriodStartAt = reader["PeriodStartAt"] as DateTime? ?? DateTime.UtcNow,
+        CreatedAt = ReadUtc(reader["CreatedAt"]) ?? DateTime.UtcNow,
+        PeriodStartAt = ReadUtc(reader["PeriodStartAt"]) ?? DateTime.UtcNow,
         CurrentUsage = reader["CurrentUsage"] as long? ?? Convert.ToInt64(reader["CurrentUsage"])
     };
+
+    /// <summary>
+    /// Converts a value read from SQL Server to a UTC-kinded <see cref="DateTime"/>.
+    /// The value is reinterpreted, not converted, because the stored values are UTC.
+    /// </summary>
+    /// <returns>The value tagged as UTC, or <c>null</c> when the column is NULL.</returns>
+    private static DateTime? ReadUtc(object value) =>
+        value is DateTime dt ? DateTime.SpecifyKind(dt, DateTimeKind.Utc) : null;
 
     private void AddParameters(DbCommand cmd, UsageQuota quota)
     {

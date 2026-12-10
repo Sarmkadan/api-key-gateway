@@ -46,16 +46,20 @@ public class UsageQuota
     /// Returns the UTC instant at which the current period ends
     /// (i.e. the start of the next period).
     /// </summary>
-    public DateTime GetPeriodEndUtc() => Period switch
+    public DateTime GetPeriodEndUtc()
     {
-        Enums.QuotaPeriod.Monthly or Enums.QuotaPeriod.Month => new DateTime(
-            PeriodStartAt.Year,
-            PeriodStartAt.Month,
-            1, 0, 0, 0, DateTimeKind.Utc).AddMonths(1),
-        Enums.QuotaPeriod.Hour => PeriodStartAt.AddHours(1),
-        Enums.QuotaPeriod.Week => PeriodStartAt.Date.AddDays(7),
-        _ => PeriodStartAt.Date.AddDays(1)
-    };
+        var start = DateTime.SpecifyKind(PeriodStartAt, DateTimeKind.Utc);
+        return Period switch
+        {
+            Enums.QuotaPeriod.Monthly or Enums.QuotaPeriod.Month => new DateTime(
+                start.Year,
+                start.Month,
+                1, 0, 0, 0, DateTimeKind.Utc).AddMonths(1),
+            Enums.QuotaPeriod.Hour => start.AddHours(1),
+            Enums.QuotaPeriod.Week => start.Date.AddDays(7),
+            _ => start.Date.AddDays(1)
+        };
+    }
 
     /// <summary>
     /// Returns the UTC start of the period that contains <paramref name="utcNow"/>.
@@ -64,8 +68,8 @@ public class UsageQuota
     {
         Enums.QuotaPeriod.Monthly or Enums.QuotaPeriod.Month => new DateTime(utcNow.Year, utcNow.Month, 1, 0, 0, 0, DateTimeKind.Utc),
         Enums.QuotaPeriod.Hour => new DateTime(utcNow.Year, utcNow.Month, utcNow.Day, utcNow.Hour, 0, 0, DateTimeKind.Utc),
-        Enums.QuotaPeriod.Week => utcNow.Date.AddDays(-(int)utcNow.DayOfWeek).ToUniversalTime(),
-        _ => utcNow.Date.ToUniversalTime()
+        Enums.QuotaPeriod.Week => DateTime.SpecifyKind(utcNow.Date.AddDays(-(int)utcNow.DayOfWeek), DateTimeKind.Utc),
+        _ => DateTime.SpecifyKind(utcNow.Date, DateTimeKind.Utc)
     };
 
     /// <summary>

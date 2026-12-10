@@ -163,4 +163,100 @@ public class UsageQuotaTests
         UsageQuota.GetPeriodStart(utcNow, QuotaPeriod.Monthly)
             .Should().Be(new DateTime(2023, 5, 1, 0, 0, 0, DateTimeKind.Utc));
     }
+
+    [Fact]
+    public void GetPeriodStart_UnspecifiedInput_Daily_ReturnsSameClockValueAsUtc()
+    {
+        // Arrange
+        var utcNow = new DateTime(2023, 5, 15, 23, 30, 0, DateTimeKind.Unspecified);
+
+        // Act
+        var start = UsageQuota.GetPeriodStart(utcNow, QuotaPeriod.Daily);
+
+        // Assert
+        start.Kind.Should().Be(DateTimeKind.Utc);
+        start.Ticks.Should().Be(utcNow.Date.Ticks);
+    }
+
+    [Fact]
+    public void GetPeriodStart_UnspecifiedInput_Week_ReturnsSameClockValueAsUtc()
+    {
+        // Arrange
+        var utcNow = new DateTime(2023, 5, 17, 9, 15, 0, DateTimeKind.Unspecified);
+
+        // Act
+        var start = UsageQuota.GetPeriodStart(utcNow, QuotaPeriod.Week);
+
+        // Assert
+        start.Kind.Should().Be(DateTimeKind.Utc);
+        start.Ticks.Should().Be(utcNow.Date.AddDays(-(int)utcNow.DayOfWeek).Ticks);
+    }
+
+    [Fact]
+    public void GetPeriodStart_UnspecifiedInput_Hour_ReturnsSameClockValueAsUtc()
+    {
+        // Arrange
+        var utcNow = new DateTime(2023, 5, 15, 12, 34, 56, DateTimeKind.Unspecified);
+
+        // Act
+        var start = UsageQuota.GetPeriodStart(utcNow, QuotaPeriod.Hour);
+
+        // Assert
+        start.Kind.Should().Be(DateTimeKind.Utc);
+        start.Ticks.Should().Be(new DateTime(2023, 5, 15, 12, 0, 0, DateTimeKind.Utc).Ticks);
+    }
+
+    [Fact]
+    public void GetPeriodStart_UnspecifiedInput_Monthly_ReturnsSameClockValueAsUtc()
+    {
+        // Arrange
+        var utcNow = new DateTime(2023, 5, 15, 12, 34, 56, DateTimeKind.Unspecified);
+
+        // Act
+        var start = UsageQuota.GetPeriodStart(utcNow, QuotaPeriod.Monthly);
+
+        // Assert
+        start.Kind.Should().Be(DateTimeKind.Utc);
+        start.Ticks.Should().Be(new DateTime(2023, 5, 1, 0, 0, 0, DateTimeKind.Utc).Ticks);
+    }
+
+    [Theory]
+    [InlineData(QuotaPeriod.Daily)]
+    [InlineData(QuotaPeriod.Week)]
+    [InlineData(QuotaPeriod.Hour)]
+    [InlineData(QuotaPeriod.Monthly)]
+    public void GetPeriodEndUtc_UnspecifiedPeriodStart_ReturnsUtcKind(QuotaPeriod period)
+    {
+        // Arrange
+        var quota = new UsageQuota
+        {
+            Period = period,
+            PeriodStartAt = new DateTime(2023, 5, 15, 10, 45, 0, DateTimeKind.Unspecified)
+        };
+
+        // Act
+        var end = quota.GetPeriodEndUtc();
+
+        // Assert
+        end.Kind.Should().Be(DateTimeKind.Utc);
+        new DateTimeOffset(end).Offset.Should().Be(TimeSpan.Zero);
+    }
+
+    [Fact]
+    public void GetPeriodEndUtc_UnspecifiedPeriodStart_Daily_KeepsClockValue()
+    {
+        // Arrange
+        var quota = new UsageQuota
+        {
+            Period = QuotaPeriod.Daily,
+            PeriodStartAt = new DateTime(2023, 5, 15, 12, 30, 0, DateTimeKind.Unspecified)
+        };
+
+        // Act
+        var end = quota.GetPeriodEndUtc();
+
+        // Assert
+        end.Kind.Should().Be(DateTimeKind.Utc);
+        end.Ticks.Should().Be(new DateTime(2023, 5, 16, 0, 0, 0, DateTimeKind.Utc).Ticks);
+    }
 }

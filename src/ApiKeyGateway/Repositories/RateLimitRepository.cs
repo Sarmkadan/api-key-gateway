@@ -234,10 +234,18 @@ public class RateLimitRepository : IRateLimitRepository
         RequestsPerUnit = reader["RequestsPerUnit"] as int? ?? 1000,
         Unit = (Domain.Enums.RateLimitUnit)(reader["Unit"] as int? ?? 3),
         IsEnabled = (reader["IsEnabled"] as bool?) ?? true,
-        CreatedAt = reader["CreatedAt"] as DateTime? ?? DateTime.UtcNow,
-        LastResetAt = reader["LastResetAt"] as DateTime?,
+        CreatedAt = ReadUtc(reader["CreatedAt"]) ?? DateTime.UtcNow,
+        LastResetAt = ReadUtc(reader["LastResetAt"]),
         CurrentRequestCount = reader["CurrentRequestCount"] as int? ?? 0
     };
+
+    /// <summary>
+    /// Converts a value read from SQL Server to a UTC-kinded <see cref="DateTime"/>.
+    /// The value is reinterpreted, not converted, because the stored values are UTC.
+    /// </summary>
+    /// <returns>The value tagged as UTC, or <c>null</c> when the column is NULL.</returns>
+    private static DateTime? ReadUtc(object value) =>
+        value is DateTime dt ? DateTime.SpecifyKind(dt, DateTimeKind.Utc) : null;
 
     private void AddParameters(DbCommand cmd, RateLimit rateLimit)
     {
