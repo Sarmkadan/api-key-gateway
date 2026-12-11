@@ -4,6 +4,7 @@
 // =====================================================================
 
 using System;
+using ApiKeyGateway.Authentication;
 using ApiKeyGateway.BackgroundWorkers;
 using ApiKeyGateway.Caching;
 using ApiKeyGateway.Events;
@@ -38,6 +39,9 @@ public static class ServiceRegistrationExtensions
 
         // Core services
         services.AddGatewayCoreServices(configuration);
+
+        // Administrative API authentication (HTTP Basic, fail-closed without credentials)
+        services.AddAdminBasicAuthentication(configuration);
 
         // Caching
         services.AddGatewayCaching(configuration);

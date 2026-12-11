@@ -52,6 +52,8 @@ app.UseMiddleware<ErrorHandlingMiddleware>();
 app.UseCors("AllowAll");
 app.UseApiKeyAuthentication();
 app.UseRequestTransformation();
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapControllers();
 
 app.MapHealthChecks("/health");

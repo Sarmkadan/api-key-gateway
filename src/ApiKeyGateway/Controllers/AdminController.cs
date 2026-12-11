@@ -4,6 +4,7 @@
 // =====================================================================
 
 using System.Security.Claims;
+using ApiKeyGateway.Authentication;
 using ApiKeyGateway.Configuration;
 using ApiKeyGateway.Domain.Enums;          // Added for AuditAction
 using ApiKeyGateway.Domain.Models;         // Added for AuditLog
@@ -26,7 +27,7 @@ namespace ApiKeyGateway.Controllers;
 /// </summary>
 [ApiController]
 [Route(Constants.ControllerRoute)]
-[Authorize]
+[Authorize(AuthenticationSchemes = AdminBasicAuthenticationHandler.SchemeName)]
 [TypeFilter(typeof(AdminActionAuditFilter))]
 public sealed class AdminController : ControllerBase
 {

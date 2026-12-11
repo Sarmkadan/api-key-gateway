@@ -276,7 +276,8 @@ public sealed class GatewayConfiguration
         "/health",
         "/docs",
         "/swagger",
-        "/openapi"
+        "/openapi",
+        "/api/admin"
     };
 
     /// <summary>
