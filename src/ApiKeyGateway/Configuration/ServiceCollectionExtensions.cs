@@ -110,6 +110,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IAuditLogService, AuditLogService>();
 
         services.AddScoped<IAuthenticationService, AuthenticationService>();
+        services.Configure<KeyRotationOptions>(configuration.GetSection(KeyRotationOptions.SectionName));
         services.AddScoped<IApiKeyRotationService, ApiKeyRotationService>();
 
         services.AddRequestCoalescing();

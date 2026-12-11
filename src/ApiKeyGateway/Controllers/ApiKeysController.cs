@@ -340,7 +340,8 @@ public class ApiKeysController : ControllerBase
                 OldKeyId = result.OldKeyId,
                 NewKeyId = result.NewKeyId,
                 ConsumerId = result.ConsumerId,
-                NewKeyExpiresAt = result.NewKeyExpiresAt
+                NewKeyExpiresAt = result.NewKeyExpiresAt,
+                OldKeyValidUntil = result.OldKeyValidUntil
             });
         }
         catch (Exception ex)
@@ -548,6 +549,9 @@ public class RotateKeyResponse
 
     /// <summary>UTC expiration time of the replacement key, or null when it does not expire.</summary>
     public DateTime? NewKeyExpiresAt { get; set; }
+
+    /// <summary>UTC time until which the old key still works during the grace period, or null when it was revoked immediately.</summary>
+    public DateTime? OldKeyValidUntil { get; set; }
 }
 
 /// <summary>

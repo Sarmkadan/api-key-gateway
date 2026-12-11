@@ -3,10 +3,12 @@
 // CTO & Software Architect
 // =============================================================================
 
+using ApiKeyGateway.Configuration;
 using ApiKeyGateway.Domain.Models;
 using ApiKeyGateway.Services;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Moq;
 using Xunit;
 
@@ -247,5 +249,155 @@ public class ApiKeyRotationServiceTests
     {
         var act = async () => await _sut.RotateKeyAsync(keyId!);
         await act.Should().ThrowAsync<ApiKeyGateway.Domain.Exceptions.ValidationException>();
+    }
+
+    /// <summary>
+    /// Tests that a positive grace period keeps the old key unrevoked and moves its expiry to now + grace.
+    /// </summary>
+    [Fact]
+    public async Task RotateKeyAsync_WithGracePeriod_DoesNotRevokeOldKeyAndExpiresItAfterGrace()
+    {
+        // Arrange
+        var oldKey = CreateActiveKey("old-key", expiresInDays: 30);
+        SetUpRotation(oldKey, revokeUpdatesStatus: false);
+
+        // Act
+        var result = await _sut.RotateKeyAsync("old-key", null, TimeSpan.FromDays(7));
+
+        // Assert
+        result.Success.Should().BeTrue();
+        _apiKeyServiceMock.Verify(s => s.RevokeKeyAsync(It.IsAny<string>()), Times.Never);
+        oldKey.Status.Should().Be(Domain.Enums.ApiKeyStatus.Active);
+        oldKey.ExpiresAt.Should().BeCloseTo(DateTime.UtcNow.AddDays(7), TimeSpan.FromMinutes(1));
+        result.OldKeyValidUntil.Should().BeCloseTo(DateTime.UtcNow.AddDays(7), TimeSpan.FromMinutes(1));
+        _repositoryMock.Verify(r => r.UpdateAsync(It.Is<ApiKey>(k => k.Id == "old-key")), Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that a grace period does not extend an old key whose expiry is already sooner than the grace end.
+    /// </summary>
+    [Fact]
+    public async Task RotateKeyAsync_WithGracePeriod_KeepsEarlierExpiryOfOldKey()
+    {
+        // Arrange
+        var oldKey = CreateActiveKey("old-key", expiresInDays: 2);
+        var originalExpiry = oldKey.ExpiresAt;
+        SetUpRotation(oldKey, revokeUpdatesStatus: false);
+
+        // Act
+        var result = await _sut.RotateKeyAsync("old-key", null, TimeSpan.FromDays(7));
+
+        // Assert
+        result.Success.Should().BeTrue();
+        oldKey.ExpiresAt.Should().Be(originalExpiry);
+        result.OldKeyValidUntil.Should().Be(originalExpiry);
+        _apiKeyServiceMock.Verify(s => s.RevokeKeyAsync(It.IsAny<string>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Tests that a zero grace period revokes the old key immediately, as before.
+    /// </summary>
+    [Fact]
+    public async Task RotateKeyAsync_ZeroGracePeriod_RevokesOldKeyImmediately()
+    {
+        // Arrange
+        var oldKey = CreateActiveKey("old-key", expiresInDays: 30);
+        SetUpRotation(oldKey, revokeUpdatesStatus: true);
+
+        // Act
+        var result = await _sut.RotateKeyAsync("old-key", null, TimeSpan.Zero);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        result.OldKeyValidUntil.Should().BeNull();
+        _apiKeyServiceMock.Verify(s => s.RevokeKeyAsync("old-key"), Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that the two-argument overload uses the grace period configured in <c>Gateway:KeyRotation</c>.
+    /// </summary>
+    [Fact]
+    public async Task RotateKeyAsync_TwoArgumentOverload_UsesConfiguredGracePeriod()
+    {
+        // Arrange
+        var oldKey = CreateActiveKey("old-key", expiresInDays: 30);
+        SetUpRotation(oldKey, revokeUpdatesStatus: false);
+        var sut = new ApiKeyRotationService(
+            _apiKeyServiceMock.Object,
+            _repositoryMock.Object,
+            _loggerMock.Object,
+            Options.Create(new KeyRotationOptions { GracePeriodDays = 7 }));
+
+        // Act
+        var result = await sut.RotateKeyAsync("old-key");
+
+        // Assert
+        result.Success.Should().BeTrue();
+        _apiKeyServiceMock.Verify(s => s.RevokeKeyAsync(It.IsAny<string>()), Times.Never);
+        oldKey.ExpiresAt.Should().BeCloseTo(DateTime.UtcNow.AddDays(7), TimeSpan.FromMinutes(1));
+    }
+
+    /// <summary>
+    /// Tests that two parallel rotations of the same key, issued through two service instances, yield exactly one success.
+    /// </summary>
+    [Fact]
+    public async Task RotateKeyAsync_ParallelCallsOnSameKeyAcrossInstances_OnlyOneSucceeds()
+    {
+        // Arrange
+        var oldKey = CreateActiveKey("old-key", expiresInDays: 30);
+        SetUpRotation(oldKey, revokeUpdatesStatus: true);
+        var sutA = new ApiKeyRotationService(_apiKeyServiceMock.Object, _repositoryMock.Object, _loggerMock.Object);
+        var sutB = new ApiKeyRotationService(_apiKeyServiceMock.Object, _repositoryMock.Object, _loggerMock.Object);
+
+        // Act
+        var results = await Task.WhenAll(
+            sutA.RotateKeyAsync("old-key", null, null),
+            sutB.RotateKeyAsync("old-key", null, null));
+
+        // Assert
+        results.Count(r => r.Success).Should().Be(1);
+        results.Count(r => !r.Success).Should().Be(1);
+        _apiKeyServiceMock.Verify(s => s.CreateKeyAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int?>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that a negative grace period is rejected with a validation exception.
+    /// </summary>
+    [Fact]
+    public async Task RotateKeyAsync_NegativeGracePeriod_ThrowsValidationException()
+    {
+        var act = async () => await _sut.RotateKeyAsync("old-key", null, TimeSpan.FromDays(-1));
+        await act.Should().ThrowAsync<ApiKeyGateway.Domain.Exceptions.ValidationException>();
+    }
+
+    private static ApiKey CreateActiveKey(string id, double expiresInDays) => new()
+    {
+        Id = id,
+        ConsumerId = "consumer-1",
+        Name = "My Key",
+        Status = Domain.Enums.ApiKeyStatus.Active,
+        CreatedAt = DateTime.UtcNow.AddDays(-1),
+        ExpiresAt = DateTime.UtcNow.AddDays(expiresInDays)
+    };
+
+    /// <summary>
+    /// Wires the mocks for a rotation of <paramref name="oldKey"/>. When <paramref name="revokeUpdatesStatus"/> is set,
+    /// the revoke mock marks the key revoked so later lookups see it as inactive, as the real service does.
+    /// </summary>
+    private void SetUpRotation(ApiKey oldKey, bool revokeUpdatesStatus)
+    {
+        _repositoryMock.Setup(r => r.GetByIdAsync(oldKey.Id)).ReturnsAsync(oldKey);
+        _repositoryMock.Setup(r => r.UpdateAsync(It.IsAny<ApiKey>())).Returns(Task.CompletedTask);
+        _apiKeyServiceMock
+            .Setup(s => s.CreateKeyAsync(oldKey.ConsumerId, It.IsAny<string>(), It.IsAny<int?>()))
+            .ReturnsAsync(() => new ApiKey { Id = Guid.NewGuid().ToString(), ConsumerId = oldKey.ConsumerId });
+
+        var revoke = _apiKeyServiceMock.Setup(s => s.RevokeKeyAsync(oldKey.Id));
+        if (revokeUpdatesStatus)
+        {
+            revoke.Callback(() => oldKey.Status = Domain.Enums.ApiKeyStatus.Revoked);
+        }
+
+        revoke.ReturnsAsync(true);
     }
 }

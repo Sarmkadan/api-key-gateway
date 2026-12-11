@@ -3,9 +3,10 @@
 // CTO & Software Architect
 // =============================================================================
 
-using System.Collections.Concurrent;
+using ApiKeyGateway.Configuration;
 using ApiKeyGateway.Domain.Exceptions;
 using ApiKeyGateway.Domain.Models;
+using Microsoft.Extensions.Options;
 
 namespace ApiKeyGateway.Services;
 
@@ -31,6 +32,12 @@ public class RotationResult
 
     /// <summary>When the new key expires</summary>
     public DateTime? NewKeyExpiresAt { get; init; }
+
+    /// <summary>
+    /// UTC time until which the old key still authenticates during the grace period.
+    /// <c>null</c> when the old key was revoked immediately.
+    /// </summary>
+    public DateTime? OldKeyValidUntil { get; init; }
 }
 
 /// <summary>
@@ -50,6 +57,21 @@ public interface IApiKeyRotationService
     /// </param>
     /// <returns>Result of the rotation operation.</returns>
     Task<RotationResult> RotateKeyAsync(string keyId, int? newExpirationDays = null);
+
+    /// <summary>
+    /// Rotates a single key by ID, keeping the original valid for <paramref name="gracePeriod"/> when it is positive.
+    /// </summary>
+    /// <param name="keyId">The ID of the key to rotate.</param>
+    /// <param name="newExpirationDays">
+    /// Expiration for the new key in days. When <c>null</c> the same TTL as the original key is used.
+    /// </param>
+    /// <param name="gracePeriod">
+    /// How long the old key keeps working. When positive, the old key is not revoked; its expiry becomes the earlier of
+    /// its current expiry and now + grace period. When <c>null</c> or zero, the old key is revoked immediately.
+    /// </param>
+    /// <returns>Result of the rotation operation.</returns>
+    /// <exception cref="ValidationException">Thrown when <paramref name="gracePeriod"/> is negative.</exception>
+    Task<RotationResult> RotateKeyAsync(string keyId, int? newExpirationDays, TimeSpan? gracePeriod);
 
     /// <summary>
     /// Rotates all active keys whose expiry falls within <paramref name="warningDays"/> from now.
@@ -108,10 +130,14 @@ public partial class ApiKeyRotationService : IApiKeyRotationService
             int total);
     }
 
+    // Shared across instances: the service is scoped, so an instance field would give each request its own lock.
+    private static readonly Dictionary<string, KeyRotationLock> _rotationLocks = new(StringComparer.Ordinal);
+    private static readonly object _rotationLocksGate = new();
+
     private readonly IApiKeyService _apiKeyService;
     private readonly IApiKeyRepository _repository;
     private readonly ILogger<ApiKeyRotationService> _logger;
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _rotationLocks = new();
+    private readonly TimeSpan _defaultGracePeriod;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ApiKeyRotationService"/> class
@@ -119,18 +145,33 @@ public partial class ApiKeyRotationService : IApiKeyRotationService
     /// <param name="apiKeyService">Service used to generate and manage API keys</param>
     /// <param name="repository">Repository used to load and persist API keys</param>
     /// <param name="logger">Logger for rotation diagnostics</param>
+    /// <param name="options">Rotation options supplying the default grace period. When <c>null</c>, rotation revokes the old key immediately.</param>
+    /// <exception cref="ConfigurationException">Thrown when <c>GracePeriodDays</c> is negative.</exception>
     public ApiKeyRotationService(
         IApiKeyService apiKeyService,
         IApiKeyRepository repository,
-        ILogger<ApiKeyRotationService> logger)
+        ILogger<ApiKeyRotationService> logger,
+        IOptions<KeyRotationOptions>? options = null)
     {
         _apiKeyService = apiKeyService ?? throw new ArgumentNullException(nameof(apiKeyService));
         _repository = repository ?? throw new ArgumentNullException(nameof(repository));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+
+        var graceDays = options?.Value.GracePeriodDays ?? 0;
+        if (graceDays < 0)
+        {
+            throw new ConfigurationException("Grace period days cannot be negative", KeyRotationOptions.SectionName + ":GracePeriodDays");
+        }
+
+        _defaultGracePeriod = TimeSpan.FromDays(graceDays);
     }
 
     /// <inheritdoc/>
-    public async Task<RotationResult> RotateKeyAsync(string keyId, int? newExpirationDays = null)
+    public Task<RotationResult> RotateKeyAsync(string keyId, int? newExpirationDays = null)
+        => RotateKeyAsync(keyId, newExpirationDays, _defaultGracePeriod);
+
+    /// <inheritdoc/>
+    public async Task<RotationResult> RotateKeyAsync(string keyId, int? newExpirationDays, TimeSpan? gracePeriod)
     {
         if (string.IsNullOrWhiteSpace(keyId))
         {
@@ -142,9 +183,14 @@ public partial class ApiKeyRotationService : IApiKeyRotationService
             throw new ValidationException("Expiration days must be positive", nameof(newExpirationDays), newExpirationDays);
         }
 
+        if (gracePeriod is { } requestedGrace && requestedGrace < TimeSpan.Zero)
+        {
+            throw new ValidationException("Grace period cannot be negative", nameof(gracePeriod), gracePeriod);
+        }
+
         // Acquire a per-key lock to prevent concurrent rotations of the same key
-        var keyLock = _rotationLocks.GetOrAdd(keyId, _ => new SemaphoreSlim(1, 1));
-        await keyLock.WaitAsync();
+        var keyLock = AcquireRotationLock(keyId);
+        await keyLock.Semaphore.WaitAsync();
 
         ApiKey? oldKey = null;
         try
@@ -175,7 +221,6 @@ public partial class ApiKeyRotationService : IApiKeyRotationService
             int? expirationDays = newExpirationDays;
             if (expirationDays is null && oldKey.ExpiresAt.HasValue)
             {
-                var remaining = (oldKey.ExpiresAt.Value - DateTime.UtcNow).TotalDays;
                 // Give the same TTL the original key had from its creation date
                 var originalTtl = (oldKey.ExpiresAt.Value - oldKey.CreatedAt).TotalDays;
                 expirationDays = (int)Math.Ceiling(originalTtl);
@@ -197,8 +242,22 @@ public partial class ApiKeyRotationService : IApiKeyRotationService
             // Persist whitelist/scope on the new key
             await _repository.UpdateAsync(newKey);
 
-            // Revoke the old key
-            await _apiKeyService.RevokeKeyAsync(keyId);
+            DateTime? oldKeyValidUntil = null;
+            if (gracePeriod is { } grace && grace > TimeSpan.Zero)
+            {
+                // Keep the old key working until the grace period ends; IsExpired retires it automatically
+                var graceEnd = DateTime.UtcNow + grace;
+                oldKey.ExpiresAt = oldKey.ExpiresAt is { } currentExpiry && currentExpiry < graceEnd
+                    ? currentExpiry
+                    : graceEnd;
+                await _repository.UpdateAsync(oldKey);
+                oldKeyValidUntil = oldKey.ExpiresAt;
+            }
+            else
+            {
+                // Revoke the old key immediately
+                await _apiKeyService.RevokeKeyAsync(keyId);
+            }
 
             Log.KeyRotated(_logger, keyId, newKey.Id, oldKey.ConsumerId);
 
@@ -208,7 +267,8 @@ public partial class ApiKeyRotationService : IApiKeyRotationService
                 NewKeyId = newKey.Id,
                 ConsumerId = oldKey.ConsumerId,
                 Success = true,
-                NewKeyExpiresAt = newKey.ExpiresAt
+                NewKeyExpiresAt = newKey.ExpiresAt,
+                OldKeyValidUntil = oldKeyValidUntil
             };
         }
         catch (Exception ex)
@@ -224,13 +284,54 @@ public partial class ApiKeyRotationService : IApiKeyRotationService
         }
         finally
         {
-            keyLock.Release();
-            // Clean up the lock if no longer needed
-            if (keyLock.CurrentCount == 1)
+            keyLock.Semaphore.Release();
+            ReleaseRotationLock(keyId, keyLock);
+        }
+    }
+
+    /// <summary>
+    /// Returns the rotation lock for a key, creating it if needed, and increments its reference count.
+    /// Every caller must pair this with <see cref="ReleaseRotationLock"/>.
+    /// </summary>
+    private static KeyRotationLock AcquireRotationLock(string keyId)
+    {
+        lock (_rotationLocksGate)
+        {
+            if (!_rotationLocks.TryGetValue(keyId, out var keyLock))
             {
-                _rotationLocks.TryRemove(keyId, out _);
+                keyLock = new KeyRotationLock();
+                _rotationLocks[keyId] = keyLock;
+            }
+
+            keyLock.ReferenceCount++;
+            return keyLock;
+        }
+    }
+
+    /// <summary>
+    /// Decrements the reference count of a rotation lock and removes it once no caller holds or waits for it.
+    /// </summary>
+    private static void ReleaseRotationLock(string keyId, KeyRotationLock keyLock)
+    {
+        lock (_rotationLocksGate)
+        {
+            keyLock.ReferenceCount--;
+            if (keyLock.ReferenceCount == 0)
+            {
+                _rotationLocks.Remove(keyId);
             }
         }
+    }
+
+    /// <summary>
+    /// Per-key semaphore plus the number of callers currently holding or waiting on it.
+    /// The reference count is guarded by <see cref="_rotationLocksGate"/>.
+    /// </summary>
+    private sealed class KeyRotationLock
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+
+        public int ReferenceCount { get; set; }
     }
 
     /// <inheritdoc/>
