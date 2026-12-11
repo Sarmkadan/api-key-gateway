@@ -27,6 +27,16 @@ public interface IApiKeyService
     Task<ApiKey> CreateKeyAsync(string consumerId, string name, int? expirationDays = null);
 
     /// <summary>
+    /// Creates a new API key and returns the plaintext value alongside the stored entity.
+    /// The plaintext is only available from this result; only its hash is persisted.
+    /// </summary>
+    /// <param name="consumerId">The ID of the consumer.</param>
+    /// <param name="name">The name of the key.</param>
+    /// <param name="expirationDays">Optional expiration days.</param>
+    /// <returns>The stored <see cref="ApiKey"/> and its plaintext value.</returns>
+    Task<CreatedApiKey> CreateKeyWithSecretAsync(string consumerId, string name, int? expirationDays = null);
+
+    /// <summary>
     /// Retrieves an API key by its ID
     /// </summary>
     /// <param name="keyId">The ID of the API key.</param>
@@ -134,12 +144,26 @@ public interface IApiKeyService
 }
 
 /// <summary>
+/// Result of creating an API key: the persisted entity and the plaintext value shown to the caller once.
+/// </summary>
+/// <param name="Key">The persisted API key entity. It holds only the hash of the plaintext.</param>
+/// <param name="PlaintextKey">The plaintext key value. Never persisted or logged; hand it to the caller once and discard it.</param>
+public sealed record CreatedApiKey(ApiKey Key, string PlaintextKey)
+{
+    /// <summary>
+    /// Returns a string representation that redacts <see cref="PlaintextKey"/>, so logging the result cannot leak the secret.
+    /// </summary>
+    public override string ToString() => $"CreatedApiKey {{ Key = {Key}, PlaintextKey = <redacted> }}";
+}
+
+/// <summary>
 /// Default implementation of <see cref="IApiKeyService"/> that creates, looks up, and manages API keys through the repository.
 /// </summary>
 public class ApiKeyService : IApiKeyService
 {
     private const string KeyPrefix = "sk";
     private const int RandomPartLength = 32;
+    private const int StoredPrefixLength = 8;
     private readonly IApiKeyRepository _repository;
     private readonly ILogger<ApiKeyService> _logger;
     private readonly IApiKeyHasher _hasher;
@@ -167,6 +191,15 @@ public class ApiKeyService : IApiKeyService
     /// <returns>The created <see cref="ApiKey"/>.</returns>
     public async Task<ApiKey> CreateKeyAsync(string consumerId, string name, int? expirationDays = null)
     {
+        var created = await CreateKeyWithSecretAsync(consumerId, name, expirationDays);
+        return created.Key;
+    }
+
+    /// <summary>
+    /// Creates a new API key and returns the plaintext value alongside the stored entity
+    /// </summary>
+    public async Task<CreatedApiKey> CreateKeyWithSecretAsync(string consumerId, string name, int? expirationDays = null)
+    {
         _logger.LogDebug("Creating API key for consumer {ConsumerId} with name {Name}", consumerId, name);
 
         if (string.IsNullOrWhiteSpace(consumerId))
@@ -191,7 +224,7 @@ public class ApiKeyService : IApiKeyService
                 ConsumerId = consumerId,
                 Name = name,
                 KeyHash = keyHash,
-                Prefix = KeyPrefix,
+                Prefix = keyValue[..StoredPrefixLength],
                 CreatedAt = DateTime.UtcNow,
                 ExpiresAt = expirationDays.HasValue ? DateTime.UtcNow.AddDays(expirationDays.Value) : null
             };
@@ -199,7 +232,7 @@ public class ApiKeyService : IApiKeyService
             var created = await _repository.CreateAsync(apiKey);
             _logger.LogInformation("API key created for consumer {ConsumerId} with name {Name}", consumerId, name);
 
-            return created;
+            return new CreatedApiKey(created, keyValue);
         }
         catch (Exception ex)
         {

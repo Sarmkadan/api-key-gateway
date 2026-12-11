@@ -5,6 +5,7 @@
 
 using ApiKeyGateway.Domain.Models;
 using ApiKeyGateway.Services;
+using ApiKeyGateway.Utilities;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -97,9 +98,113 @@ public class ApiKeyServiceTests
         result.Should().NotBeNull();
         result.ConsumerId.Should().Be(consumerId);
         result.Name.Should().Be(keyName);
-        result.Prefix.Should().Be("sk");
+        result.Prefix.Should().HaveLength(8).And.StartWith("sk_");
         captured!.KeyHash.Should().NotBeNullOrWhiteSpace();
         _repositoryMock.Verify(r => r.CreateAsync(It.IsAny<ApiKey>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ApiKeyService.CreateKeyWithSecretAsync"/> returns a plaintext key that starts with "sk_" and has the expected length (3 + 32 characters).
+    /// </summary>
+    [Fact]
+    public async Task CreateKeyWithSecretAsync_ValidArguments_ReturnsPlaintextWithSkPrefixAndExpectedLength()
+    {
+        // Arrange
+        _repositoryMock
+            .Setup(r => r.CreateAsync(It.IsAny<ApiKey>()))
+            .ReturnsAsync((ApiKey k) => k);
+
+        // Act
+        var result = await _sut.CreateKeyWithSecretAsync("consumer-1", "Plaintext Key");
+
+        // Assert
+        result.PlaintextKey.Should().StartWith("sk_");
+        result.PlaintextKey.Should().HaveLength(35);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ApiKeyService.CreateKeyWithSecretAsync"/> stores the hash of the returned plaintext key, not the plaintext itself.
+    /// The hasher is mocked so the test can capture the exact value that was hashed.
+    /// </summary>
+    [Fact]
+    public async Task CreateKeyWithSecretAsync_ValidArguments_StoresHashOfReturnedPlaintext()
+    {
+        // Arrange
+        var hasherMock = new Mock<IApiKeyHasher>();
+        var hashedInputs = new List<string>();
+        hasherMock
+            .Setup(h => h.Hash(It.IsAny<string>()))
+            .Callback<string>(hashedInputs.Add)
+            .Returns<string>(input => "hash-of:" + input);
+        _repositoryMock
+            .Setup(r => r.CreateAsync(It.IsAny<ApiKey>()))
+            .ReturnsAsync((ApiKey k) => k);
+        var sut = new ApiKeyService(_repositoryMock.Object, _loggerMock.Object, hasherMock.Object);
+
+        // Act
+        var result = await sut.CreateKeyWithSecretAsync("consumer-1", "Hash Key");
+
+        // Assert
+        hashedInputs.Should().ContainSingle().Which.Should().Be(result.PlaintextKey);
+        result.Key.KeyHash.Should().Be(hasherMock.Object.Hash(result.PlaintextKey));
+    }
+
+    /// <summary>
+    /// Tests that <see cref="ApiKeyService.CreateKeyWithSecretAsync"/> persists a Prefix equal to the first 8 characters of the plaintext key.
+    /// </summary>
+    [Fact]
+    public async Task CreateKeyWithSecretAsync_ValidArguments_PrefixIsFirstEightCharactersOfPlaintext()
+    {
+        // Arrange
+        ApiKey? captured = null;
+        _repositoryMock
+            .Setup(r => r.CreateAsync(It.IsAny<ApiKey>()))
+            .Callback<ApiKey>(k => captured = k)
+            .ReturnsAsync((ApiKey k) => k);
+
+        // Act
+        var result = await _sut.CreateKeyWithSecretAsync("consumer-1", "Prefix Key");
+
+        // Assert
+        result.Key.Prefix.Should().Be(result.PlaintextKey[..8]);
+        captured!.Prefix.Should().Be(result.PlaintextKey[..8]);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="CreatedApiKey.ToString"/> does not include the plaintext key, so logging the result cannot leak it.
+    /// </summary>
+    [Fact]
+    public void CreatedApiKey_ToString_RedactsPlaintextKey()
+    {
+        // Arrange
+        const string plaintext = "sk_AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        var created = new CreatedApiKey(new ApiKey { Id = "key-1", Prefix = "sk_AbCdE" }, plaintext);
+
+        // Act
+        var text = created.ToString();
+
+        // Assert
+        text.Should().NotContain(plaintext);
+        text.Should().Contain("key-1");
+    }
+
+    /// <summary>
+    /// Tests that two keys created in a row have different plaintext values.
+    /// </summary>
+    [Fact]
+    public async Task CreateKeyWithSecretAsync_CalledTwice_ReturnsDifferentPlaintextKeys()
+    {
+        // Arrange
+        _repositoryMock
+            .Setup(r => r.CreateAsync(It.IsAny<ApiKey>()))
+            .ReturnsAsync((ApiKey k) => k);
+
+        // Act
+        var first = await _sut.CreateKeyWithSecretAsync("consumer-1", "First");
+        var second = await _sut.CreateKeyWithSecretAsync("consumer-1", "Second");
+
+        // Assert
+        first.PlaintextKey.Should().NotBe(second.PlaintextKey);
     }
 
     /// <summary>

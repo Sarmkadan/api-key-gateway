@@ -53,8 +53,11 @@ public class ApiKeysController : ControllerBase
 
         try
         {
-            var apiKey = await _apiKeyService.CreateKeyAsync(request.ConsumerId, request.Name, request.ExpirationDays);
+            var created = await _apiKeyService.CreateKeyWithSecretAsync(request.ConsumerId, request.Name, request.ExpirationDays);
+            var apiKey = created.Key;
             _logger.LogInformation("API key created for consumer {ConsumerId}", request.ConsumerId);
+
+            Response.Headers["Cache-Control"] = "no-store";
 
             return CreatedAtAction(nameof(GetKeyById), new { id = apiKey.Id }, new CreateKeyResponse
             {
@@ -62,7 +65,8 @@ public class ApiKeysController : ControllerBase
                 ConsumerId = apiKey.ConsumerId,
                 Name = apiKey.Name,
                 ExpiresAt = apiKey.ExpiresAt,
-                CreatedAt = apiKey.CreatedAt
+                CreatedAt = apiKey.CreatedAt,
+                Key = created.PlaintextKey
             });
         }
         catch (InvalidApiKeyException ex)
@@ -475,6 +479,12 @@ public class CreateKeyResponse
 
     /// <summary>UTC time when the key was created.</summary>
     public DateTime CreatedAt { get; set; }
+
+    /// <summary>
+    /// Plaintext API key, set only in the create response and never stored. Null in any other response.
+    /// It cannot be retrieved after creation.
+    /// </summary>
+    public string? Key { get; set; }
 }
 
 /// <summary>
